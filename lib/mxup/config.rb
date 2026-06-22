@@ -13,15 +13,28 @@ module Mxup
   # rest of the system (Launcher, Reconciler, StatusView…) never has to know
   # about profiles.
   class Config
-    attr_reader :session, :setup, :windows, :layouts, :layout_names,
-                :profile, :profile_names, :default_profile
+    KNOWN_TOP_LEVEL_KEYS    = %w[session setup root live_env required_env windows layouts profiles default_profile].freeze
+    KNOWN_WINDOW_KEYS       = %w[root command env wait_for live_env].freeze
+    KNOWN_LAYOUT_GROUP_KEYS = %w[panes split].freeze
+    KNOWN_PROFILE_KEYS      = %w[setup root layouts live_env windows].freeze
+
+    attr_reader :session, :setup, :root, :windows, :layouts, :layout_names,
+                :profile, :profile_names, :default_profile, :live_env,
+                :live_env_dir, :required_env, :env_file_path
 
     def initialize(path, profile: nil)
       raw = YAML.safe_load(File.read(path), permitted_classes: [Symbol])
+      validate_keys!(raw, KNOWN_TOP_LEVEL_KEYS, 'top level')
       resolve_profile!(raw, profile)
-      @session = raw.fetch('session')
-      @setup   = raw['setup']&.strip
-      @windows = parse_windows(raw.fetch('windows'))
+      @session      = raw.fetch('session')
+      @setup        = raw['setup']&.strip
+      @root         = resolve_root(raw['root'], path)
+      @live_env_dir = config_base_dir(path)
+      @live_env     = parse_live_env(raw['live_env'])
+      @required_env = parse_required_env(raw['required_env'])
+      @env_file_path = env_file_path_for(path)
+      @windows      = parse_windows(raw.fetch('windows'))
+      validate_window_live_env!
       @layouts, @layout_names = parse_layouts(raw['layouts'])
     end
 
@@ -91,6 +104,8 @@ module Mxup
     def apply_profile_overrides!(raw, override)
       return unless override.is_a?(Hash)
 
+      validate_keys!(override, KNOWN_PROFILE_KEYS, "profile '#{@profile}'")
+
       if override.key?('session')
         raise ArgumentError,
               "Profile '#{@profile}' cannot override 'session'; profiles of the " \
@@ -98,7 +113,14 @@ module Mxup
       end
 
       raw['setup']   = override['setup']   if override.key?('setup')
+      raw['root']    = override['root']    if override.key?('root')
       raw['layouts'] = override['layouts'] if override.key?('layouts')
+
+      if override.key?('live_env')
+        base_le = raw['live_env'] || {}
+        prof_le = override['live_env'] || {}
+        raw['live_env'] = base_le.merge(prof_le)
+      end
 
       removed = []
       (override['windows'] || {}).each do |wname, woverride|
@@ -150,14 +172,121 @@ module Mxup
     def parse_windows(hash)
       hash.map do |name, opts|
         opts ||= {}
+        validate_keys!(opts, KNOWN_WINDOW_KEYS, "window '#{name}'")
         Window.new(
           name:     name,
-          root:     File.expand_path(opts.fetch('root')),
+          root:     resolve_window_root(opts.fetch('root')),
           command:  opts['command']&.strip,
           env:      opts['env'] || {},
-          wait_for: WaitSpec.parse(opts['wait_for'])
+          wait_for: WaitSpec.parse(opts['wait_for']),
+          live_env: Array(opts['live_env']).map(&:to_s)
         )
       end
+    end
+
+    # Top-level live_env: { VAR_NAME => shell command }. The command's stdout
+    # becomes the variable's value; it is re-evaluated on every (re)start and
+    # polled by the watcher, so rotating whatever it reads restarts dependents.
+    # Commands run in the config's base dir (see #live_env_dir), so relative
+    # paths inside them resolve there regardless of a window's own root.
+    def parse_live_env(raw)
+      return {} if raw.nil?
+      unless raw.is_a?(Hash)
+        raise ArgumentError, "live_env must be a map of VAR => command, got #{raw.class}"
+      end
+
+      raw.each_with_object({}) do |(name, command), acc|
+        if command.nil? || command.to_s.strip.empty?
+          raise ArgumentError, "live_env '#{name}' must specify a command"
+        end
+        acc[name.to_s] = command.to_s.strip
+      end
+    end
+
+    # Env vars that must hold a value before `mxup up` will start anything.
+    # Two forms:
+    #   required_env: [DATABASE_URL, API_KEY]          # names only
+    #   required_env: { API_KEY: "from the dashboard" } # name => description
+    # Descriptions (optional) are written as comments into the scaffolded
+    # env file so the user knows what each value is for.
+    def parse_required_env(raw)
+      case raw
+      when nil
+        []
+      when Array
+        raw.map { |name| RequiredVar.new(name: name.to_s, description: nil) }
+      when Hash
+        raw.map do |name, desc|
+          RequiredVar.new(name: name.to_s, description: desc&.to_s&.strip)
+        end
+      else
+        raise ArgumentError,
+              'required_env must be a list of names or a map of NAME => description, ' \
+              "got #{raw.class}"
+      end
+    end
+
+    # The `<config-name>.env` file sits next to the config file itself, so
+    # several configs sharing a directory (e.g. ~/.config/mxup) don't collide.
+    def env_file_path_for(config_path)
+      expanded = File.expand_path(config_path)
+      File.join(File.dirname(expanded), "#{File.basename(expanded, '.*')}.env")
+    end
+
+    def validate_window_live_env!
+      pool = @live_env.keys.to_set
+      @windows.each do |win|
+        win.live_env.each do |var|
+          next if pool.include?(var)
+          raise ArgumentError,
+                "Window '#{win.name}': live_env '#{var}' not declared in top-level live_env"
+        end
+      end
+    end
+
+    # Top-level `root` is resolved relative to the config file's "project
+    # directory" — that's the directory containing the config, except when
+    # the config lives in a project-local `.mxup/` directory, in which case
+    # we use its parent. That way a checked-in `.mxup/dev.yml` can write
+    # `root: .` and mean "the repo root", not "the .mxup/ folder".
+    def resolve_root(raw_root, config_path)
+      return nil unless raw_root
+      expanded = expand_env_vars(raw_root.to_s, 'root')
+      File.expand_path(expanded, config_base_dir(config_path))
+    end
+
+    # Substitute $VAR and ${VAR} references from the process environment.
+    # An unset variable is a hard error: silently expanding to "" would
+    # resolve the path against the wrong base, so we fail loudly instead.
+    def expand_env_vars(value, context)
+      value.gsub(/\$\{(\w+)\}|\$(\w+)/) do
+        name = Regexp.last_match(1) || Regexp.last_match(2)
+        ENV[name] || raise(ArgumentError,
+                           "#{context}: environment variable '#{name}' is not set")
+      end
+    end
+
+    def validate_keys!(hash, allowed, context)
+      return unless hash.is_a?(Hash)
+      extra = hash.keys.map(&:to_s) - allowed
+      return if extra.empty?
+      raise ArgumentError,
+            "#{context}: unknown key(s) #{extra.map(&:inspect).join(', ')} " \
+            "(allowed: #{allowed.join(', ')})"
+    end
+
+    def config_base_dir(config_path)
+      dir = File.dirname(File.expand_path(config_path))
+      File.basename(dir) == LOCAL_CONFIG_DIR ? File.dirname(dir) : dir
+    end
+
+    # When the config declares a top-level `root`, relative window roots are
+    # resolved against it. Absolute paths and `~/...` are unaffected because
+    # File.expand_path ignores the base in those cases.
+    def resolve_window_root(window_root)
+      base = @root || Dir.pwd
+      expanded = expand_env_vars(window_root.to_s, 'window root')
+      File.expand_path(expanded, base)
     end
 
     def parse_layouts(raw)
@@ -175,6 +304,8 @@ module Mxup
 
         groups_hash.each do |group_name, group_opts|
           group_opts ||= {}
+          validate_keys!(group_opts, KNOWN_LAYOUT_GROUP_KEYS,
+                         "layout '#{layout_name}' group '#{group_name}'")
           pane_names = Array(group_opts['panes'])
 
           pane_names.each do |pn|
@@ -203,12 +334,15 @@ module Mxup
     end
   end
 
-  Window    = Struct.new(:name, :root, :command, :env, :wait_for, keyword_init: true)
-  PaneGroup = Struct.new(:name, :window_names, :split,           keyword_init: true)
+  Window      = Struct.new(:name, :root, :command, :env, :wait_for, :live_env, keyword_init: true)
+  PaneGroup   = Struct.new(:name, :window_names, :split,           keyword_init: true)
+  RequiredVar = Struct.new(:name, :description,                    keyword_init: true)
 
   # A readiness check attached to a window.
   WaitSpec = Struct.new(:type, :target, :timeout, :interval, :label, keyword_init: true) do
     CHECK_TYPES = %w[tcp http path script].freeze
+    OPTION_KEYS = %w[timeout interval label].freeze
+    ALLOWED_KEYS = (CHECK_TYPES + OPTION_KEYS).freeze
 
     def self.parse(raw)
       case raw
@@ -217,6 +351,12 @@ module Mxup
       when String
         new(type: :tcp, target: raw, timeout: nil, interval: 2, label: raw)
       when Hash
+        extra = raw.keys.map(&:to_s) - ALLOWED_KEYS
+        unless extra.empty?
+          raise ArgumentError,
+                "wait_for: unknown key(s) #{extra.map(&:inspect).join(', ')} " \
+                "(allowed: #{ALLOWED_KEYS.join(', ')})"
+        end
         found = CHECK_TYPES & raw.keys
         unless found.size == 1
           raise ArgumentError,

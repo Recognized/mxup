@@ -24,28 +24,51 @@
 
 session: myapp-dev
 
+# Base directory for the windows below. Relative values are resolved against
+# the directory containing this file, so dropping this config into
+# `.mxup/dev.yml` inside the repo would let you write `root: .` instead.
+root: ~/code/myapp
+
 setup: |
   # Runs in every window before its command. Replace with whatever your
   # project needs (direnv, nvm, asdf, sourcing a .env, etc.).
   eval "$(direnv export zsh)"
 
+# Env vars whose values come from a command and get rotated periodically.
+# Each value is a shell command (run in this file's directory) whose stdout
+# becomes the variable. mxup launches a background watcher; when a command's
+# output changes, every window that lists the var in its `live_env:` block is
+# auto-restarted.
+live_env:
+  GRAZIE_TOKEN: cat ~/.grazie-token
+
+# Env vars that must be filled in before `mxup up` will start anything.
+# On `up`, mxup checks `myapp-dev.env` (next to this file); if any of these
+# are unset it scaffolds that file with a blank line per var (the descriptions
+# below become comments), then aborts so you can fill them in. Every window
+# sources the file, so the values are available everywhere. Git-ignore *.env.
+required_env:
+  STRIPE_SECRET_KEY: Test-mode secret key from the Stripe dashboard
+  DATABASE_PASSWORD: Password for the local postgres role
+
 windows:
   docker:
-    root: ~/code/myapp-infra
+    root: ../myapp-infra              # = ~/code/myapp-infra
     command: docker compose --profile ${DOCKER_PROFILES:-core} up
 
   api:
-    root: ~/code/myapp/api
+    root: api                         # = ~/code/myapp/api
     wait_for:
       tcp: localhost:5432
       timeout: 120
+    live_env: [GRAZIE_TOKEN]          # re-exported via `cat ~/.grazie-token`; changed output restarts this window
     env:
       APP_ENV: development
       DATABASE_URL: postgres://localhost/myapp_dev
     command: ./gradlew run
 
   worker:
-    root: ~/code/myapp/worker
+    root: worker
     wait_for: localhost:6379          # shorthand for a tcp check (redis)
     env:
       APP_ENV: development
@@ -54,7 +77,7 @@ windows:
     command: ./gradlew run
 
   scheduler:
-    root: ~/code/myapp/scheduler
+    root: scheduler
     wait_for: localhost:5432
     env:
       APP_ENV: development
@@ -62,7 +85,7 @@ windows:
     command: ./gradlew run
 
   frontend:
-    root: ~/code/myapp/frontend
+    root: frontend
     wait_for:
       http: http://localhost:8080/health
       timeout: 60
@@ -71,13 +94,13 @@ windows:
     command: pnpm run dev
 
   storybook:
-    root: ~/code/myapp/frontend
+    root: frontend
     command: pnpm run storybook
 
   scratch:
     # No `command` -> plain interactive shell, handy for ad-hoc work
     # (e.g. `mxup exec -t myapp-dev:scratch "./gradlew test"`).
-    root: ~/code/myapp
+    root: .                           # = ~/code/myapp
 
 layouts:
   full:

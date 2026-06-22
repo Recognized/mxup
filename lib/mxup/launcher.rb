@@ -56,6 +56,15 @@ module Mxup
       sections << "# mxup launcher for #{window.name}"
       sections << "cd #{Shellwords.escape(window.root)}"
 
+      # Required env vars: source the (already-validated) env file so every
+      # window inherits the values. Done before setup/command so they can
+      # reference them. `set -a` auto-exports each assignment to children.
+      if @config.required_env.any?
+        sections << ''
+        path = Shellwords.escape(@config.env_file_path)
+        sections << "set -a; [ -f #{path} ] && . #{path}; set +a"
+      end
+
       if @config.setup && !@config.setup.empty?
         sections << ''
         @config.setup.split("\n").each { |l| sections << l }
@@ -64,6 +73,15 @@ module Mxup
       if window.wait_for
         sections << ''
         sections.concat(build_wait_block(window.wait_for))
+      end
+
+      if window.live_env.any?
+        sections << ''
+        dir = Shellwords.escape(@config.live_env_dir)
+        window.live_env.each do |var|
+          command = @config.live_env.fetch(var)
+          sections << %(export #{var}="$({ cd #{dir} && #{command}; } 2>/dev/null)")
+        end
       end
 
       if window.env.any?
@@ -112,9 +130,11 @@ module Mxup
     private
 
     def content?(window)
-      (@config.setup && !@config.setup.empty?) ||
+      @config.required_env.any? ||
+        (@config.setup && !@config.setup.empty?) ||
         window.wait_for ||
         window.env.any? ||
+        window.live_env.any? ||
         (window.command && !window.command.empty?)
     end
 

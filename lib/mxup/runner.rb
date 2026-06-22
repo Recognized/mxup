@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'fileutils'
+require 'rbconfig'
+
 module Mxup
   # Public programmatic API. Composes the focused helpers — nothing here
   # should contain real business logic, only wiring and delegation.
@@ -29,7 +32,9 @@ module Mxup
 
     def up
       handle_profile_switch
+      require_env!
       reconciler.up
+      ensure_watcher unless @dry_run
     end
 
     def status(lines:)
@@ -47,6 +52,7 @@ module Mxup
         return
       end
 
+      stop_watcher
       graceful_stop.call
       Tmux.kill_session(@session)
       launcher.cleanup
@@ -99,6 +105,36 @@ module Mxup
 
     private
 
+    # --- required env gate -------------------------------------------------
+
+    # Before `up` does anything, every var declared in `required_env` must have
+    # a non-empty value in the config's `.env` file. If some are missing, write
+    # (or extend) a template so the user has something to fill in, then abort
+    # with instructions. Under --dry-run we only report — no file is written.
+    def require_env!
+      return if @config.required_env.empty?
+
+      env_file = EnvFile.new(@config)
+      missing  = env_file.missing
+      return if missing.empty?
+
+      if @dry_run
+        names = missing.map(&:name).join(', ')
+        $stdout.puts "[dry-run] Required env not set: #{names} (#{@config.env_file_path})"
+        return
+      end
+
+      env_file.scaffold!
+      details = missing.map do |rv|
+        rv.description ? "  #{rv.name} — #{rv.description}" : "  #{rv.name}"
+      end
+      abort <<~MSG.chomp
+        Missing required environment variable(s):
+        #{details.join("\n")}
+        Fill in the values in #{@config.env_file_path}, then re-run `mxup up`.
+      MSG
+    end
+
     # --- profile switching -------------------------------------------------
 
     # Before `up` runs, make sure we aren't stepping on a different profile
@@ -141,12 +177,8 @@ module Mxup
       end
       # Two C-c's handle both "foreground is command" and "foreground is a
       # sub-prompt waiting on input"; the sleep gives the shell time to redraw.
-      delay = Runner.interrupt_delay
-      Tmux.send_interrupt(@session, target_ref)
-      sleep delay
-      Tmux.send_interrupt(@session, target_ref)
-      sleep delay
-      Tmux.send_keys(@session, target_ref, launcher.command_for(win))
+      Restarter.restart(@session, target_ref, launcher.command_for(win),
+                        interrupt_delay: Runner.interrupt_delay)
       $stdout.puts "  #{win.name}: restarted"
     end
 
@@ -184,6 +216,65 @@ module Mxup
           $stdout.puts "#{wn}\t#{@session}:#{t}"
         end
       end
+    end
+
+    # --- watcher supervisor -----------------------------------------------
+
+    # Start a background `mxup watch` if the config declares any live_env
+    # vars. Always tear down any prior watcher first — its in-memory config
+    # may be stale (e.g. the user edited the YAML before re-running `up`).
+    def ensure_watcher
+      return if @config.live_env.empty?
+
+      stop_watcher
+      log_path = Watcher.log_path(@session)
+      pid_path = Watcher.pid_path(@session)
+      FileUtils.mkdir_p(File.dirname(log_path))
+
+      pid = Process.spawn(*watcher_command,
+                          [:out, :err] => [log_path, 'a'],
+                          pgroup: true)
+      Process.detach(pid)
+      File.write(pid_path, "#{pid}\n")
+      $stdout.puts "Watcher started (pid #{pid}, watching #{@config.live_env.size} command(s))."
+    end
+
+    def stop_watcher
+      pid_path = Watcher.pid_path(@session)
+      return unless File.exist?(pid_path)
+
+      pid = File.read(pid_path).strip.to_i
+      if pid > 0 && watcher_alive?(pid)
+        begin
+          Process.kill(:TERM, pid)
+        rescue Errno::ESRCH, Errno::EPERM
+          # already gone
+        end
+      end
+      File.delete(pid_path) if File.exist?(pid_path)
+      state = Watcher.state_path(@session)
+      File.delete(state) if File.exist?(state)
+    end
+
+    def watcher_alive?(pid)
+      Process.kill(0, pid)
+      true
+    rescue Errno::ESRCH, Errno::EPERM
+      false
+    end
+
+    def watcher_command
+      cmd = mxup_executable + ['watch', @session]
+      cmd.concat(['-p', @config.profile]) if @config.profile
+      cmd
+    end
+
+    def mxup_executable
+      # Re-invoke this same Ruby + same gem entry point so a child watcher
+      # runs the exact code that started it (important when the user runs
+      # mxup from a checkout rather than the installed gem).
+      bin = File.expand_path('../../bin/mxup', __dir__)
+      File.exist?(bin) ? [RbConfig.ruby, bin] : ['mxup']
     end
 
     # --- lazily-built collaborators ---------------------------------------

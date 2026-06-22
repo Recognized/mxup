@@ -1,13 +1,13 @@
 ---
 name: mxup
-description: Manage tmux sessions via mxup — a declarative tmux session manager. Use when the user mentions mxup, tmux panes/windows/sessions, or when running, restarting, or capturing output from commands in tmux panes started by mxup. Prefer `mxup exec` over raw `tmux send-keys` / `tmux wait-for` / `tmux capture-pane`. Also use when editing mxup config files (typically `~/.config/mxup/<name>.yml` or files matching `mxup*.yml`).
+description: Manage tmux sessions via mxup — a declarative tmux session manager. Use when the user mentions mxup, tmux panes/windows/sessions, or when running, restarting, or capturing output from commands in tmux panes started by mxup. Prefer `mxup exec` over raw `tmux send-keys` / `tmux wait-for` / `tmux capture-pane`. Also use when editing mxup config files (typically `~/.config/mxup/<name>.yml`, project-local `./.mxup/<name>.yml`, or files matching `mxup*.yml`).
 ---
 
 # mxup
 
 **Declarative tmux session manager with reconciliation.** A YAML file describes windows, commands, and layouts. `mxup up` brings the live tmux session into agreement with it: creates missing, restarts crashed, removes undeclared, leaves healthy alone. Idempotent — re-running `up` is safe.
 
-Configs live in `~/.config/mxup/<name>.yml` (or pass `-f <path>`).
+Configs live in `~/.config/mxup/<name>.yml`, in a project-local `./.mxup/<name>.yml` (takes precedence over the global dir), or via `-f <path>`.
 
 ## When to use this skill
 
@@ -59,6 +59,7 @@ See [reference.md](reference.md) for the full config shape. Key rules when editi
 - **Preserve window declaration order** — it drives pane/window order.
 - A window without `command` is an interactive shell (useful for scratch panes).
 - Changing `wait_for`, `env`, or `command` takes effect on the next `mxup restart <window>` or `mxup up` *after the pane goes idle* — `up` alone won't restart a still-running healthy process. After editing, remind the user to restart the affected window (or do it yourself when appropriate).
+- `required_env` gates `mxup up`: vars listed there must hold a value in `<config-name>.env` (next to the config) or `up` scaffolds that file and aborts until they're filled in. Suggest git-ignoring `*.env`. See [reference.md](reference.md#required-env-vars).
 
 ## Profiles
 

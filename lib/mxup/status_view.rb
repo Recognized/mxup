@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 
 require 'set'
+require 'json'
 
 module Mxup
   # Renders `mxup status` output.
   class StatusView
     INDENT = '    '
+    # Max length for the `command:` line in `mxup status` (long JVM -cp, etc.).
+    STATUS_COMMAND_MAX = 256
 
     def initialize(config, resolver:, out: nil)
       @config       = config
@@ -34,6 +37,7 @@ module Mxup
       bits << "layout: #{active}"             if active
       suffix       = bits.empty? ? '' : " (#{bits.join(', ')})"
       out.puts "SESSION: #{@session} — up since #{created_at}#{suffix}"
+      render_watcher_line
       out.puts
 
       panes           = Tmux.list_panes(@session)
@@ -53,6 +57,43 @@ module Mxup
     end
 
     private
+
+    def render_watcher_line
+      return if @config.live_env.empty?
+
+      pid_path   = Watcher.pid_path(@session)
+      state_path = Watcher.state_path(@session)
+      pid        = File.exist?(pid_path) ? File.read(pid_path).strip.to_i : nil
+      alive      = pid && pid > 0 && watcher_alive?(pid)
+
+      if alive
+        count = @config.live_env.size
+        last  = last_restart_summary(state_path)
+        out.puts "watcher: pid #{pid} (#{count} command#{count == 1 ? '' : 's'}#{last})"
+      else
+        out.puts 'watcher: not running'
+      end
+    end
+
+    def watcher_alive?(pid)
+      Process.kill(0, pid)
+      true
+    rescue Errno::ESRCH, Errno::EPERM
+      false
+    end
+
+    def last_restart_summary(state_path)
+      return '' unless File.exist?(state_path)
+
+      data = JSON.parse(File.read(state_path))
+      last = data['last_restart'] || {}
+      return '' if last.empty?
+
+      win, ts = last.max_by { |_, v| v }
+      ", last restart #{win} at #{Time.at(ts).strftime('%H:%M:%S')}"
+    rescue StandardError
+      ''
+    end
 
     def render_group(group, panes, lines, printed)
       group_panes = panes.select { |p| p[:name] == group.name }
@@ -139,11 +180,19 @@ module Mxup
     def running_status(pane, indent)
       leaf    = ProcessProbe.leaf_pid(pane[:pid])
       cmd     = ProcessProbe.ps_field(leaf, 'args') || pane[:fg_cmd]
+      cmd     = truncate_status_command(cmd)
       elapsed = ProcessProbe.ps_field(leaf, 'etime')&.strip || '?'
       started = ProcessProbe.ps_field(leaf, 'lstart') || '?'
       "RUNNING  pid=#{leaf}  elapsed=#{elapsed}  fg=#{pane[:fg_cmd]}\n" \
         "#{indent}command: #{cmd}\n" \
         "#{indent}started: #{started}"
+    end
+
+    def truncate_status_command(str)
+      return str if str.nil? || str.empty?
+      return str if str.length <= STATUS_COMMAND_MAX
+
+      "#{str[0, STATUS_COMMAND_MAX - 3]}..."
     end
   end
 end

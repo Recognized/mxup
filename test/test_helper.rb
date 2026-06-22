@@ -7,6 +7,7 @@
 require 'minitest/autorun'
 require 'tmpdir'
 require 'fileutils'
+require 'stringio'
 
 # Load the library from source (not bin/), so tests don't pay the CLI dispatch
 # cost and can exercise modules in isolation.

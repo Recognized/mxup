@@ -53,10 +53,34 @@ mxup down myapp-dev
 
 ## Config format
 
-Configs live in `~/.config/mxup/<name>.yml` or can be passed via `-f path`.
+Configs live in `~/.config/mxup/<name>.yml`, in a project-local `./.mxup/<name>.yml`, or can be passed via `-f path`.
+
+### Where mxup looks for a config
+
+In order, `mxup` tries:
+
+1. `-f <path>` if supplied.
+2. `./.mxup/<name>.yml` — project-local, takes precedence over the global dir.
+3. `~/.config/mxup/<name>.yml`.
+4. `./mxup.yml` — bare config in the current directory.
+5. The sole `*.yml` in `./.mxup/`, if exactly one is present.
+6. The sole `*.yml` in `~/.config/mxup/`, if exactly one is present.
+
+A project-local `.mxup/` directory is handy for committing per-repo dev sessions alongside the code:
+
+```bash
+mkdir .mxup
+cp examples/myapp-dev.yml .mxup/dev.yml
+mxup up dev      # picks up ./.mxup/dev.yml
+```
 
 ```yaml
 session: my-project
+
+# Optional. Relative paths are resolved against the config file's directory
+# (or, when the config lives in `.mxup/`, against the project root that
+# contains it — so a checked-in `.mxup/dev.yml` can just say `root: .`).
+root: ~/projects/my-app
 
 # Shell snippet run in every window before the command
 setup: |
@@ -65,22 +89,22 @@ setup: |
 
 windows:
   database:
-    root: ~/projects/my-app
+    root: .                        # = ~/projects/my-app
     command: docker compose up postgres redis
 
   backend:
-    root: ~/projects/my-app/backend
+    root: backend                  # = ~/projects/my-app/backend
     wait_for: localhost:5432
     env:
       DATABASE_URL: postgres://localhost/myapp_dev
     command: ./start-server.sh
 
   frontend:
-    root: ~/projects/my-app/frontend
+    root: frontend
     command: npm run dev
 
   shell:
-    root: ~/projects/my-app
+    root: .
 ```
 
 ### Fields
@@ -89,13 +113,15 @@ windows:
 |-------|----------|-------------|
 | `session` | yes | tmux session name |
 | `setup` | no | Shell snippet prepended to every window's command |
+| `root` | no | Base directory for relative window `root` values. Relative paths resolve against the config file's directory — or, if the config lives in a project-local `.mxup/` directory, against `.mxup/`'s parent (the project root). `~` and absolute paths are kept as-is. Supports `$VAR` / `${VAR}` env-var expansion (an unset variable is an error). |
+| `required_env` | no | Env vars that must be filled in before `mxup up` will start (see [Required env vars](#required-env-vars)) |
 | `windows` | yes | Ordered map of window definitions |
 
 Per window:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `root` | yes | Working directory (supports `~`) |
+| `root` | yes | Working directory. `~` and absolute paths are kept as-is; relative paths resolve against the top-level `root` (or CWD if unset). Supports `$VAR` / `${VAR}` env-var expansion (an unset variable is an error). |
 | `command` | no | Command to run. Omit for an interactive shell. |
 | `env` | no | Map of environment variables to export |
 | `wait_for` | no | Readiness check to pass before running command (see below) |
@@ -159,6 +185,107 @@ Then override at invocation:
 ```bash
 APP_ENV=production mxup up my-project
 ```
+
+### Live env (command-backed env vars with auto-restart)
+
+For env vars whose value comes from a command you re-run periodically (auth
+tokens, short-lived credentials), declare them under `live_env`. Each value
+is a shell command whose stdout becomes the variable's value:
+
+```yaml
+live_env:
+  GRAZIE_TOKEN: cat ~/.grazie-token
+  AWS_SESSION_TOKEN: aws configure export-credentials --format env | sed -n 's/.*AWS_SESSION_TOKEN=//p'
+
+windows:
+  api:
+    root: api
+    live_env: [GRAZIE_TOKEN]
+    command: ./gradlew run
+
+  worker:
+    root: worker
+    live_env: [GRAZIE_TOKEN, AWS_SESSION_TOKEN]
+    command: ./gradlew run
+```
+
+The window's launcher exports each variable from its command's output
+(`export GRAZIE_TOKEN="$(cat ~/.grazie-token)"`) before running its own
+command, so the value is always read fresh on (re)start. Commands run in
+the config's base directory, so relative paths inside them resolve the same
+way as `root` — regardless of an individual window's `root`.
+
+When `mxup up` finds a `live_env` block in the config, it spawns a
+background watcher process for the session. The watcher re-evaluates each
+command on an interval; whenever a command's output changes, it restarts
+every window whose `live_env` list references it. So `echo new >
+~/.grazie-token` is enough to bounce `api` and `worker` with the new value
+— no manual restart. A command that exits non-zero is treated as "no value
+yet" and never triggers a restart on its own.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `live_env` (top-level) | no | Map of env var name → shell command. The command's stdout is the value; it runs in the config's base directory. |
+| `live_env` (per-window) | no | List of names from the top-level pool that this window depends on. Unknown names are an error. |
+
+The watcher is stopped automatically by `mxup down`. Its PID, log, and
+last-restart state live under `~/.local/share/mxup/<session>/`. `mxup
+status` shows the watcher's PID and the most recent restart it issued.
+
+### Required env vars
+
+Some values can't live in the config because they're secret or
+machine-specific (API keys, DB passwords). Declare them under `required_env`
+and `mxup up` will refuse to start until they're supplied:
+
+```yaml
+required_env:
+  DATABASE_PASSWORD:                          # list/name-only form
+  STRIPE_SECRET_KEY: Test key from the dashboard   # map form: name => description
+
+windows:
+  api:
+    root: api
+    command: ./gradlew run
+```
+
+Values are read from a dotenv-style file named after the config, sitting
+right next to it — `~/.config/mxup/myapp-dev.yml` → `~/.config/mxup/myapp-dev.env`
+(a project-local `.mxup/dev.yml` → `.mxup/dev.env`).
+
+On `mxup up`, mxup checks that each required var has a non-empty value in
+that file. If any are missing, it **creates or extends** the file with a
+blank `NAME=` line for each (descriptions become `#` comments), tells you
+what's missing, and aborts:
+
+```
+$ mxup up myapp-dev
+Missing required environment variable(s):
+  DATABASE_PASSWORD
+  STRIPE_SECRET_KEY — Test key from the dashboard
+Fill in the values in /Users/me/.config/mxup/myapp-dev.env, then re-run `mxup up`.
+```
+
+```ini
+# myapp-dev.env  (generated)
+DATABASE_PASSWORD=
+
+# Test key from the dashboard
+STRIPE_SECRET_KEY=
+```
+
+Fill in the blanks and re-run. Existing values are never overwritten, so the
+file is safe to keep around. Each window's launcher sources it (`set -a; . file;
+set +a`) before `setup` and `command`, so every window inherits the values.
+
+`--dry-run` reports what's missing but writes nothing and doesn't abort.
+
+> **Keep it out of git.** The `.env` file holds secrets — add `*.env` (or
+> `.mxup/*.env` for project-local configs) to your `.gitignore`.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `required_env` | no | List of names (`[A, B]`) or a map of `name => description`. Gates `mxup up`; values come from the adjacent `<config-name>.env` file. |
 
 ### Layouts
 

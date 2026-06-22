@@ -9,3 +9,7 @@
 Gemfile.lock
 
 .DS_Store
+.idea/
+
+# mxup required_env value files (hold secrets)
+*.env

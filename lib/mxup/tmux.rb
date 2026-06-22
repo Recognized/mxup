@@ -7,6 +7,12 @@ module Mxup
   # knows about mxup's own config. Kept as a module so callers can reference
   # Mxup::Tmux.list_panes(...) without instantiating anything.
   module Tmux
+    # Raised when a tmux command that is expected to succeed exits non-zero.
+    # Carries tmux's own stderr so a failure surfaces with context (e.g. a
+    # "pane too small" split) at the point it happens, instead of as a
+    # confusing downstream error like "can't find pane 4".
+    class Error < StandardError; end
+
     module_function
 
     # --- inspection --------------------------------------------------------
@@ -54,26 +60,26 @@ module Mxup
     # --- mutation ----------------------------------------------------------
 
     def new_session(name, first_window_name, root)
-      system("tmux new-session -d -s #{esc(name)} -n #{esc(first_window_name)} -c #{esc(root)}")
+      run!('new-session', "tmux new-session -d -s #{esc(name)} -n #{esc(first_window_name)} -c #{esc(root)}")
     end
 
     def new_window(session, name, root)
-      system("tmux new-window -t #{esc(session)} -n #{esc(name)} -c #{esc(root)}")
+      run!('new-window', "tmux new-window -t #{esc(session)} -n #{esc(name)} -c #{esc(root)}")
     end
 
     def split_window(session, window, root, target_pane: nil)
       target = target_pane \
         ? "#{esc(session)}:#{esc(window)}.#{target_pane}" \
         : "#{esc(session)}:#{esc(window)}"
-      system("tmux split-window -t #{target} -c #{esc(root)} -d")
+      run!('split-window', "tmux split-window -t #{target} -c #{esc(root)} -d")
     end
 
     def select_layout(session, window, layout)
-      system("tmux select-layout -t #{esc(session)}:#{esc(window)} #{esc(layout)}")
+      run!('select-layout', "tmux select-layout -t #{esc(session)}:#{esc(window)} #{esc(layout)}")
     end
 
     def join_pane(session, src_window, dst_window)
-      system("tmux join-pane -s #{esc(session)}:#{esc(src_window)} -t #{esc(session)}:#{esc(dst_window)} -d")
+      run!('join-pane', "tmux join-pane -s #{esc(session)}:#{esc(src_window)} -t #{esc(session)}:#{esc(dst_window)} -d")
     end
 
     # Break a pane out into its own window. Without an explicit -t target,
@@ -81,20 +87,20 @@ module Mxup
     # would send it to whichever session the user happens to be attached to
     # when running tests. Always pin the destination to the source session.
     def break_pane(session, window, pane_index, new_window_name)
-      system("tmux break-pane -s #{esc(session)}:#{esc(window)}.#{pane_index} " \
-             "-t #{esc(session)}: -n #{esc(new_window_name)} -d")
+      run!('break-pane', "tmux break-pane -s #{esc(session)}:#{esc(window)}.#{pane_index} " \
+           "-t #{esc(session)}: -n #{esc(new_window_name)} -d")
     end
 
     def rename_window(session, old_name, new_name)
-      system("tmux rename-window -t #{esc(session)}:#{esc(old_name)} #{esc(new_name)}")
+      run!('rename-window', "tmux rename-window -t #{esc(session)}:#{esc(old_name)} #{esc(new_name)}")
     end
 
     def set_pane_title(session, window, pane_index, title)
-      system("tmux select-pane -t #{esc(session)}:#{esc(window)}.#{pane_index} -T #{esc(title)}")
+      run!('select-pane', "tmux select-pane -t #{esc(session)}:#{esc(window)}.#{pane_index} -T #{esc(title)}")
     end
 
     def set_environment(session, key, value)
-      system("tmux set-environment -t #{esc(session)} #{esc(key)} #{esc(value)}")
+      run!('set-environment', "tmux set-environment -t #{esc(session)} #{esc(key)} #{esc(value)}")
     end
 
     # Returns the value stored in the session's environment, or nil if unset
@@ -114,11 +120,11 @@ module Mxup
     end
 
     def send_keys(session, target, keys)
-      system("tmux send-keys -t #{esc(session)}:#{esc(target)} #{esc(keys)} Enter")
+      run!('send-keys', "tmux send-keys -t #{esc(session)}:#{esc(target)} #{esc(keys)} Enter")
     end
 
     def send_interrupt(session, target)
-      system("tmux send-keys -t #{esc(session)}:#{esc(target)} C-c")
+      run!('send-keys', "tmux send-keys -t #{esc(session)}:#{esc(target)} C-c")
     end
 
     def move_window(session, src_name, dst_index)
@@ -138,6 +144,17 @@ module Mxup
 
     def esc(val)
       Shellwords.escape(val.to_s)
+    end
+
+    # Run a tmux command that must succeed. Captures stdout+stderr so a
+    # failure can be re-raised with tmux's own message; returns true on
+    # success. Best-effort calls (predicates, teardown, reordering) keep
+    # using system() directly and stay tolerant of failure.
+    def run!(action, cmd)
+      output = `#{cmd} 2>&1`.strip
+      return true if $?.success?
+
+      raise Error, "tmux #{action} failed#{output.empty? ? '' : ": #{output}"}"
     end
   end
 end

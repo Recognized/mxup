@@ -6,7 +6,7 @@ module Mxup
   # Argv parser + dispatch. Keeps parsing rules in one place; the actual
   # behaviour lives in Runner and the focused modules it drives.
   class CLI
-    COMMANDS = %w[up status down restart layout target exec].freeze
+    COMMANDS = %w[up status down restart layout target exec watch].freeze
 
     def run(argv)
       args, options = parse(argv.dup)
@@ -60,6 +60,7 @@ module Mxup
       when 'restart', 'target'          then run_restart_or_target(command, args, options)
       when 'layout'                     then run_layout(args, options)
       when 'exec'                       then run_exec(args, options)
+      when 'watch'                      then run_watch(args, options)
       else
         abort "Unknown command: #{command}. Use: #{COMMANDS.join(', ')}"
       end
@@ -93,6 +94,18 @@ module Mxup
       target_layout ? runner.switch_layout(target_layout) : runner.show_layouts
     end
 
+    # `mxup watch [name]` — runs the live_env command watcher in the foreground.
+    # Mostly used internally: `Runner#up` spawns this detached when the config
+    # declares any `live_env`. Useful in the foreground for debugging.
+    def run_watch(args, options)
+      name   = args.shift
+      config = load_config(options[:config], name, options[:profile])
+      if config.live_env.empty?
+        abort "Config has no live_env declared; nothing to watch."
+      end
+      exit Watcher.new(config).run
+    end
+
     def run_exec(args, options)
       target = options[:target] || args.shift
       abort 'Usage: mxup exec -t [name:]WINDOW "command"' if target.nil? || target.empty?
@@ -124,10 +137,15 @@ module Mxup
       end
 
       # Ambiguous: is `spec` a config name or a window name?
-      looks_like_config = File.exist?(File.join(CONFIG_DIR, "#{spec}.yml")) ||
+      looks_like_config = config_exists?(spec) ||
                           (options[:config] && spec !~ /,/)
       return [spec, args] if looks_like_config
       [nil, [spec] + args]
+    end
+
+    def config_exists?(name)
+      File.exist?(File.join(local_config_dir, "#{name}.yml")) ||
+        File.exist?(File.join(CONFIG_DIR, "#{name}.yml"))
     end
 
     def build_runner(options, name)
@@ -137,7 +155,10 @@ module Mxup
 
     def load_config(explicit_path, name, profile = nil)
       path = resolve_config(explicit_path, name)
-      abort "Config not found. Provide -f path or place config in #{CONFIG_DIR}/" unless path
+      unless path
+        abort "Config not found. Provide -f path, place config in #{CONFIG_DIR}/, " \
+              "or in a local ./#{LOCAL_CONFIG_DIR}/ directory."
+      end
       Config.new(path, profile: profile)
     rescue ArgumentError => e
       abort e.message
@@ -145,26 +166,40 @@ module Mxup
 
     # Config resolution order:
     #   1. explicit -f path
-    #   2. ~/.config/mxup/<name>.yml
-    #   3. ./mxup.yml
-    #   4. sole *.yml in ~/.config/mxup/
+    #   2. ./.mxup/<name>.yml          (project-local, takes precedence)
+    #   3. ~/.config/mxup/<name>.yml
+    #   4. ./mxup.yml
+    #   5. sole *.yml in ./.mxup/
+    #   6. sole *.yml in ~/.config/mxup/
     def resolve_config(explicit, name)
       return explicit if explicit && File.exist?(explicit)
 
       if name
-        candidate = File.join(CONFIG_DIR, "#{name}.yml")
-        return candidate if File.exist?(candidate)
+        local_named = File.join(local_config_dir, "#{name}.yml")
+        return local_named if File.exist?(local_named)
+
+        global_named = File.join(CONFIG_DIR, "#{name}.yml")
+        return global_named if File.exist?(global_named)
       end
 
-      local = File.join(Dir.pwd, 'mxup.yml')
-      return local if File.exist?(local)
+      bare = File.join(Dir.pwd, 'mxup.yml')
+      return bare if File.exist?(bare)
 
-      if Dir.exist?(CONFIG_DIR)
-        configs = Dir.glob(File.join(CONFIG_DIR, '*.yml'))
-        return configs.first if configs.size == 1
-      end
+      sole = sole_config_in(local_config_dir) || sole_config_in(CONFIG_DIR)
+      return sole if sole
 
       nil
+    end
+
+    def local_config_dir
+      File.join(Dir.pwd, LOCAL_CONFIG_DIR)
+    end
+
+    def sole_config_in(dir)
+      return nil unless Dir.exist?(dir)
+
+      configs = Dir.glob(File.join(dir, '*.yml'))
+      configs.size == 1 ? configs.first : nil
     end
   end
 end

@@ -183,6 +183,178 @@ class ConfigTest < Minitest::Test
     assert_equal File.expand_path('~/some/path'), config.windows.first.root
   end
 
+  def test_top_level_root_defaults_to_nil
+    config = make_config(<<~YAML)
+      session: s
+      windows:
+        w: { root: /tmp }
+    YAML
+    assert_nil config.root
+  end
+
+  def test_top_level_root_relative_is_resolved_against_config_dir
+    path = write_yaml(<<~YAML)
+      session: s
+      root: ./srv
+      windows:
+        w: { root: . }
+    YAML
+    config = Mxup::Config.new(path)
+    expected = File.expand_path('srv', File.dirname(path))
+    assert_equal expected, config.root
+    assert_equal expected, config.windows.first.root
+  end
+
+  def test_relative_root_for_config_in_dot_mxup_resolves_to_project_root
+    # Mirror the `.mxup/dev.yml` layout a project would check in.
+    dot_mxup = File.join(@dir, '.mxup')
+    FileUtils.mkdir_p(dot_mxup)
+    path = File.join(dot_mxup, 'dev.yml')
+    File.write(path, <<~YAML)
+      session: s
+      root: .
+      windows:
+        api: { root: api }
+    YAML
+
+    config = Mxup::Config.new(path)
+    project_root = File.expand_path(@dir)
+    assert_equal project_root, config.root
+    assert_equal File.join(project_root, 'api'),
+                 config.window_by_name('api').root
+  end
+
+  def test_top_level_root_absolute_is_used_as_is
+    config = make_config(<<~YAML)
+      session: s
+      root: /var/lib/app
+      windows:
+        w: { root: . }
+    YAML
+    assert_equal '/var/lib/app', config.root
+    assert_equal '/var/lib/app', config.windows.first.root
+  end
+
+  def test_top_level_root_with_tilde_expands_home
+    config = make_config(<<~YAML)
+      session: s
+      root: ~/projects/app
+      windows:
+        w: { root: . }
+    YAML
+    assert_equal File.expand_path('~/projects/app'), config.root
+    assert_equal File.expand_path('~/projects/app'), config.windows.first.root
+  end
+
+  def test_window_root_is_resolved_relative_to_top_level_root
+    path = write_yaml(<<~YAML)
+      session: s
+      root: ./srv
+      windows:
+        api:      { root: api }
+        frontend: { root: web/app }
+    YAML
+    config = Mxup::Config.new(path)
+    base = File.expand_path('srv', File.dirname(path))
+    assert_equal File.join(base, 'api'),     config.window_by_name('api').root
+    assert_equal File.join(base, 'web/app'), config.window_by_name('frontend').root
+  end
+
+  def test_absolute_window_root_ignores_top_level_root
+    config = make_config(<<~YAML)
+      session: s
+      root: /srv
+      windows:
+        w: { root: /opt/elsewhere }
+    YAML
+    assert_equal '/opt/elsewhere', config.windows.first.root
+  end
+
+  def test_tilde_window_root_ignores_top_level_root
+    config = make_config(<<~YAML)
+      session: s
+      root: /srv
+      windows:
+        w: { root: ~/elsewhere }
+    YAML
+    assert_equal File.expand_path('~/elsewhere'), config.windows.first.root
+  end
+
+  def test_env_var_in_top_level_root_is_expanded
+    ENV['MXUP_TEST_REPO'] = '/srv/ultimate'
+    config = make_config(<<~YAML)
+      session: s
+      root: $MXUP_TEST_REPO
+      windows:
+        w: { root: . }
+    YAML
+    assert_equal '/srv/ultimate', config.root
+    assert_equal '/srv/ultimate', config.windows.first.root
+  ensure
+    ENV.delete('MXUP_TEST_REPO')
+  end
+
+  def test_env_var_braces_and_suffix_in_root
+    ENV['MXUP_TEST_REPO'] = '/srv/ultimate'
+    config = make_config(<<~YAML)
+      session: s
+      root: ${MXUP_TEST_REPO}/sub
+      windows:
+        w: { root: api }
+    YAML
+    assert_equal '/srv/ultimate/sub',     config.root
+    assert_equal '/srv/ultimate/sub/api', config.windows.first.root
+  ensure
+    ENV.delete('MXUP_TEST_REPO')
+  end
+
+  def test_env_var_in_window_root_is_expanded
+    ENV['MXUP_TEST_DIR'] = '/opt/here'
+    config = make_config(<<~YAML)
+      session: s
+      windows:
+        w: { root: $MXUP_TEST_DIR }
+    YAML
+    assert_equal '/opt/here', config.windows.first.root
+  ensure
+    ENV.delete('MXUP_TEST_DIR')
+  end
+
+  def test_unset_env_var_in_root_raises
+    ENV.delete('MXUP_TEST_MISSING')
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        root: $MXUP_TEST_MISSING
+        windows:
+          w: { root: . }
+      YAML
+    end
+    assert_match(/MXUP_TEST_MISSING/, err.message)
+  end
+
+  def test_profile_can_override_top_level_root
+    path = write_yaml(<<~YAML)
+      session: s
+      root: ./local
+      windows:
+        w: { root: api }
+      profiles:
+        local:   {}
+        staging:
+          root: ./staging
+    YAML
+    base_dir = File.dirname(path)
+
+    local = Mxup::Config.new(path, profile: 'local')
+    assert_equal File.expand_path('local',     base_dir), local.root
+    assert_equal File.expand_path('local/api', base_dir), local.windows.first.root
+
+    staging = Mxup::Config.new(path, profile: 'staging')
+    assert_equal File.expand_path('staging',     base_dir), staging.root
+    assert_equal File.expand_path('staging/api', base_dir), staging.windows.first.root
+  end
+
   def test_window_by_name_finds_declared_windows
     config = make_config(<<~YAML)
       session: s
@@ -206,6 +378,210 @@ class ConfigTest < Minitest::Test
     ].each do |yaml|
       assert_raises(KeyError) { make_config(yaml) }
     end
+  end
+
+  # --- unknown-key validation -------------------------------------------
+
+  def test_unknown_top_level_key_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        live-env:
+          TOKEN: /tmp/t
+        windows:
+          w: { root: /tmp }
+      YAML
+    end
+    assert_match(/top level/,  err.message)
+    assert_match(/live-env/,   err.message)
+  end
+
+  def test_unknown_window_key_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        windows:
+          w:
+            root: /tmp
+            live-env: [TOKEN]
+      YAML
+    end
+    assert_match(/window 'w'/, err.message)
+    assert_match(/live-env/,   err.message)
+  end
+
+  def test_unknown_layout_group_key_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        windows:
+          w: { root: /tmp }
+        layouts:
+          full:
+            g: { panes: [w], splits: tiled }
+      YAML
+    end
+    assert_match(/layout 'full' group 'g'/, err.message)
+    assert_match(/splits/,                  err.message)
+  end
+
+  def test_unknown_profile_override_key_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        windows:
+          w: { root: /tmp }
+        profiles:
+          staging:
+            window: { w: ~ }
+      YAML
+    end
+    assert_match(/profile 'staging'/, err.message)
+    assert_match(/window/,            err.message)
+  end
+
+  def test_unknown_wait_for_key_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        windows:
+          w:
+            root: /tmp
+            wait_for: { tcp: "a:1", time_out: 60 }
+      YAML
+    end
+    assert_match(/wait_for/,  err.message)
+    assert_match(/time_out/,  err.message)
+  end
+
+  # --- live_env ---------------------------------------------------------
+
+  def test_live_env_defaults_to_empty
+    config = make_config(<<~YAML)
+      session: s
+      windows:
+        w: { root: /tmp }
+    YAML
+    assert_equal({}, config.live_env)
+    assert_equal([], config.windows.first.live_env)
+  end
+
+  def test_top_level_live_env_stores_command_verbatim
+    config = make_config(<<~YAML)
+      session: s
+      live_env:
+        GRAZIE_TOKEN: cat ~/.grazie-token
+      windows:
+        w: { root: /tmp }
+    YAML
+    assert_equal 'cat ~/.grazie-token', config.live_env['GRAZIE_TOKEN']
+  end
+
+  def test_live_env_dir_is_config_base_dir
+    path = write_yaml(<<~YAML)
+      session: s
+      live_env:
+        TOKEN: cat ./tokens/auth
+      windows:
+        w: { root: /tmp }
+    YAML
+    config = Mxup::Config.new(path)
+    assert_equal File.dirname(path), config.live_env_dir
+  end
+
+  def test_window_live_env_list_is_captured
+    config = make_config(<<~YAML)
+      session: s
+      live_env:
+        FOO: cat /tmp/foo
+        BAR: cat /tmp/bar
+      windows:
+        w:
+          root: /tmp
+          live_env: [FOO, BAR]
+    YAML
+    assert_equal %w[FOO BAR], config.windows.first.live_env
+  end
+
+  def test_window_live_env_referencing_unknown_var_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        live_env:
+          KNOWN: cat /tmp/known
+        windows:
+          w:
+            root: /tmp
+            live_env: [UNKNOWN]
+      YAML
+    end
+    assert_match(/UNKNOWN/, err.message)
+  end
+
+  def test_live_env_requires_a_command_value
+    assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        live_env:
+          TOKEN:
+        windows:
+          w: { root: /tmp }
+      YAML
+    end
+  end
+
+  # --- required_env -----------------------------------------------------
+
+  def test_required_env_defaults_to_empty
+    config = make_config(<<~YAML)
+      session: s
+      windows:
+        w: { root: /tmp }
+    YAML
+    assert_equal [], config.required_env
+  end
+
+  def test_required_env_list_form_has_no_descriptions
+    config = make_config(<<~YAML)
+      session: s
+      required_env: [DATABASE_URL, API_KEY]
+      windows:
+        w: { root: /tmp }
+    YAML
+    assert_equal %w[DATABASE_URL API_KEY], config.required_env.map(&:name)
+    assert_equal [nil, nil],               config.required_env.map(&:description)
+  end
+
+  def test_required_env_map_form_captures_descriptions
+    config = make_config(<<~YAML)
+      session: s
+      required_env:
+        API_KEY: Key from the dashboard
+        DEBUG:
+      windows:
+        w: { root: /tmp }
+    YAML
+    api = config.required_env.find { |rv| rv.name == 'API_KEY' }
+    dbg = config.required_env.find { |rv| rv.name == 'DEBUG' }
+    assert_equal 'Key from the dashboard', api.description
+    assert_nil                             dbg.description
+  end
+
+  def test_required_env_rejects_unsupported_shape
+    assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        required_env: "API_KEY"
+        windows:
+          w: { root: /tmp }
+      YAML
+    end
+  end
+
+  def test_env_file_path_sits_next_to_config_named_after_it
+    path = write_yaml("session: s\nwindows:\n  w: { root: /tmp }\n", name: 'myapp-dev.yml')
+    config = Mxup::Config.new(path)
+    assert_equal File.join(File.dirname(path), 'myapp-dev.env'), config.env_file_path
   end
 end
 
@@ -383,6 +759,48 @@ class ConfigProfilesTest < Minitest::Test
     group = config.groups_for('full').first
     assert_equal 'grp',    group.name
     assert_equal %w[a c],  group.window_names
+  end
+
+  def test_profile_merges_top_level_live_env
+    config = make_config(<<~YAML, profile: 'staging')
+      session: s
+      live_env:
+        TOKEN: cat ~/.token
+        EXTRA: cat ~/.extra
+      windows:
+        w:
+          root: /tmp
+          live_env: [TOKEN]
+      profiles:
+        local:   {}
+        staging:
+          live_env:
+            TOKEN: cat ~/.staging-token
+    YAML
+    assert_equal 'cat ~/.staging-token',
+                 config.live_env['TOKEN'],   'profile overrides per key'
+    assert_equal 'cat ~/.extra',
+                 config.live_env['EXTRA'],   'untouched keys inherited'
+  end
+
+  def test_profile_can_replace_window_live_env_list
+    config = make_config(<<~YAML, profile: 'staging')
+      session: s
+      live_env:
+        A: cat ~/.a
+        B: cat ~/.b
+      windows:
+        w:
+          root: /tmp
+          live_env: [A, B]
+      profiles:
+        local:   {}
+        staging:
+          windows:
+            w:
+              live_env: [A]
+    YAML
+    assert_equal %w[A], config.windows.first.live_env
   end
 
   def test_profile_can_replace_layouts_entirely
@@ -684,6 +1102,93 @@ class LauncherTest < Minitest::Test
                  "expected setup < wait < env < command, got #{positions.inspect}"
   end
 
+  # --- live_env ---------------------------------------------------------
+
+  def test_script_emits_live_env_export_before_regular_env
+    script = script_for(<<~YAML)
+      session: s
+      live_env:
+        GRAZIE_TOKEN: cat ~/.grazie-token
+      windows:
+        w:
+          root: /tmp
+          live_env: [GRAZIE_TOKEN]
+          env:
+            APP_ENV: dev
+          command: ./run
+    YAML
+    assert_includes script, 'export GRAZIE_TOKEN="$({ cd '
+    assert_includes script, '&& cat ~/.grazie-token; } 2>/dev/null)"'
+    assert_includes script, 'export APP_ENV=dev'
+    assert script.index('GRAZIE_TOKEN=') < script.index('APP_ENV='),
+           'live_env should be exported before regular env so env can reference it'
+  end
+
+  def test_script_runs_live_env_command_in_config_base_dir
+    path = write_yaml(<<~YAML)
+      session: s
+      live_env:
+        TOKEN: cat token
+      windows:
+        w:
+          root: /tmp
+          live_env: [TOKEN]
+          command: ./run
+    YAML
+    config   = Mxup::Config.new(path)
+    launcher = Mxup::Launcher.new(config, runtime_root: File.join(@dir, 'runtime'))
+    script   = launcher.build_script(config.windows.first)
+    assert_includes script, %(cd #{Shellwords.escape(File.dirname(path))} && cat token)
+  end
+
+  def test_launcher_script_is_written_for_window_with_only_live_env
+    config, launcher = launcher_for(<<~YAML)
+      session: s
+      live_env:
+        TOKEN: cat /tmp/token
+      windows:
+        w:
+          root: /tmp
+          live_env: [TOKEN]
+    YAML
+    launcher.write_all
+    assert File.exist?(launcher.script_path('w')),
+           'live_env alone should still produce a launcher script'
+    refute_equal '', launcher.command_for(config.windows.first)
+  end
+
+  # --- required_env -----------------------------------------------------
+
+  def test_script_sources_env_file_when_required_env_declared
+    path = write_yaml(<<~YAML)
+      session: s
+      required_env: [API_KEY]
+      windows:
+        w:
+          root: /tmp
+          command: ./run
+    YAML
+    config   = Mxup::Config.new(path)
+    launcher = Mxup::Launcher.new(config, runtime_root: File.join(@dir, 'runtime'))
+    script   = launcher.build_script(config.windows.first)
+
+    assert_includes script, ". #{Shellwords.escape(config.env_file_path)}"
+    assert script.index('set -a') < script.index('./run'),
+           'env file should be sourced before the command'
+  end
+
+  def test_window_with_only_required_env_still_gets_a_launcher
+    config, launcher = launcher_for(<<~YAML)
+      session: s
+      required_env: [API_KEY]
+      windows:
+        shell:
+          root: /tmp
+    YAML
+    refute_equal '', launcher.command_for(config.windows.first),
+                 'required_env alone should produce a launcher script'
+  end
+
   # --- build_wait_block by check type -----------------------------------
 
   def build_wait_block_for(yaml)
@@ -824,6 +1329,253 @@ class LauncherTest < Minitest::Test
 end
 
 # ---------------------------------------------------------------------------
+# EnvFile — required_env validation + .env scaffolding (pure; tmp dirs only)
+# ---------------------------------------------------------------------------
+
+class EnvFileTest < Minitest::Test
+  include TestHelpers::TmpDir
+
+  def config_with(required, name: 'app.yml')
+    write_yaml(<<~YAML, name: name)
+      session: s
+      required_env: #{required}
+      windows:
+        w: { root: /tmp }
+    YAML
+    Mxup::Config.new(File.join(@dir, name))
+  end
+
+  def env_path(config)
+    config.env_file_path
+  end
+
+  def test_missing_lists_vars_absent_from_the_file
+    config = config_with('[A, B]')
+    File.write(env_path(config), "A=set\n")
+    assert_equal %w[B], Mxup::EnvFile.new(config).missing.map(&:name)
+  end
+
+  def test_blank_value_counts_as_missing
+    config = config_with('[A]')
+    File.write(env_path(config), "A=\n")
+    assert_equal %w[A], Mxup::EnvFile.new(config).missing.map(&:name)
+  end
+
+  def test_nothing_missing_when_all_present
+    config = config_with('[A, B]')
+    File.write(env_path(config), "A=1\nB=2\n")
+    assert_empty Mxup::EnvFile.new(config).missing
+  end
+
+  def test_parse_strips_comments_blanks_and_quotes
+    config = config_with('[A]')
+    File.write(env_path(config), <<~ENV)
+      # a comment
+      A="quoted value"
+
+      B='single'
+    ENV
+    parsed = Mxup::EnvFile.new(config).parse
+    assert_equal 'quoted value', parsed['A']
+    assert_equal 'single',       parsed['B']
+  end
+
+  def test_scaffold_creates_file_with_descriptions_as_comments
+    write_yaml(<<~YAML, name: 'app.yml')
+      session: s
+      required_env:
+        API_KEY: Key from the dashboard
+        DEBUG:
+      windows:
+        w: { root: /tmp }
+    YAML
+    config = Mxup::Config.new(File.join(@dir, 'app.yml'))
+
+    Mxup::EnvFile.new(config).scaffold!
+    body = File.read(config.env_file_path)
+
+    assert_includes body, '# Key from the dashboard'
+    assert_includes body, 'API_KEY='
+    assert_includes body, 'DEBUG='
+    refute_match(/# DEBUG\b/, body) # no description -> no comment line
+  end
+
+  def test_scaffold_preserves_existing_values_and_only_appends_new_keys
+    config = config_with('[KEPT, NEW]')
+    File.write(env_path(config), "KEPT=already-here\n")
+
+    Mxup::EnvFile.new(config).scaffold!
+    body = File.read(env_path(config))
+
+    assert_includes body, 'KEPT=already-here', 'existing value untouched'
+    assert_includes body, 'NEW='
+    assert_equal 1, body.scan(/^KEPT=/).size, 'should not duplicate existing keys'
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Runner#up — required_env gate (dry-run + abort paths, no real tmux)
+# ---------------------------------------------------------------------------
+
+class RunnerRequiredEnvTest < Minitest::Test
+  include TestHelpers::TmpDir
+  include TestHelpers::TmuxStubs
+
+  def config_for(name: 'app.yml')
+    write_yaml(<<~YAML, name: name)
+      session: s
+      required_env:
+        API_KEY: from the dashboard
+      windows:
+        w: { root: /tmp, command: sleep 600 }
+    YAML
+    Mxup::Config.new(File.join(@dir, name))
+  end
+
+  def test_aborts_and_scaffolds_when_required_env_missing
+    stub_tmux(has_session?: false)
+    config = config_for
+    runner = Mxup::Runner.new(config)
+
+    assert_raises(SystemExit) { capture_io { runner.up } }
+    assert File.exist?(config.env_file_path), 'should scaffold a template'
+    assert_includes File.read(config.env_file_path), 'API_KEY='
+  end
+
+  def test_proceeds_when_required_env_is_filled_in
+    config = config_for
+    File.write(config.env_file_path, "API_KEY=secret\n")
+    stub_tmux(
+      has_session?: false,
+      new_session: true, new_window: true, send_keys: true,
+      set_pane_title: true, set_environment: true, select_layout: true
+    )
+
+    runner = Mxup::Runner.new(config, dry_run: true)
+    out, = capture_io { runner.up }
+    refute_includes out, 'Required env not set'
+  end
+
+  def test_dry_run_reports_missing_without_writing_or_aborting
+    stub_tmux(has_session?: false)
+    config = config_for
+    runner = Mxup::Runner.new(config, dry_run: true)
+
+    out, = capture_io { runner.up }
+    assert_includes out, 'Required env not set: API_KEY'
+    refute File.exist?(config.env_file_path), 'dry-run must not write the env file'
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Watcher — command-output polling fans out restarts to dependent windows
+# ---------------------------------------------------------------------------
+
+class WatcherTest < Minitest::Test
+  include TestHelpers::TmpDir
+  include TestHelpers::TmuxStubs
+
+  def setup
+    super
+    @sent = []
+    @interrupts = []
+    stub_tmux(
+      has_session?: true,
+      list_windows: ->(_s) { [window(name: 'api'), window(name: 'worker')] },
+      list_panes:   ->(_s) {
+        [pane(name: 'api', fg_cmd: 'java'), pane(name: 'worker', fg_cmd: 'java')]
+      },
+      send_interrupt: ->(s, t) { @interrupts << [s, t]; true },
+      send_keys:      ->(s, t, k) { @sent << [s, t, k]; true }
+    )
+  end
+
+  def make_watcher(config)
+    launcher = Mxup::Launcher.new(config, runtime_root: File.join(@dir, 'rt'))
+    Mxup::Watcher.new(config, launcher: launcher, interval: 0,
+                              out: StringIO.new, err: StringIO.new)
+  end
+
+  def write_token(name, content)
+    path = File.join(@dir, name)
+    File.write(path, content)
+    path
+  end
+
+  def config_with_two_windows(token_path)
+    yaml = <<~YAML
+      session: s
+      live_env:
+        TOKEN: cat #{token_path}
+      windows:
+        api:
+          root: /tmp
+          live_env: [TOKEN]
+          command: ./api
+        worker:
+          root: /tmp
+          live_env: [TOKEN]
+          command: ./worker
+    YAML
+    Mxup::Config.new(write_yaml(yaml))
+  end
+
+  def test_output_change_restarts_all_dependent_windows
+    token = write_token('token', 'initial')
+    Mxup::Runner.interrupt_delay = 0   # don't sleep in test
+    watcher = make_watcher(config_with_two_windows(token))
+
+    File.write(token, 'rotated')   # same file, new contents -> new command output
+    watcher.tick
+
+    restarted = @sent.map { |_s, t, _k| t }
+    assert_includes restarted, 'api'
+    assert_includes restarted, 'worker'
+  ensure
+    Mxup::Runner.interrupt_delay = Mxup::Runner::DEFAULT_INTERRUPT_DELAY
+  end
+
+  def test_unchanged_output_does_nothing
+    token = write_token('token', 'initial')
+    Mxup::Runner.interrupt_delay = 0
+    watcher = make_watcher(config_with_two_windows(token))
+
+    # Rewrite identical contents (bumps mtime, but output is unchanged).
+    File.write(token, 'initial')
+    watcher.tick
+    assert_empty @sent
+  ensure
+    Mxup::Runner.interrupt_delay = Mxup::Runner::DEFAULT_INTERRUPT_DELAY
+  end
+
+  def test_failing_command_does_not_trigger_restart
+    Mxup::Runner.interrupt_delay = 0
+    # File never created, so `cat` exits non-zero on every tick.
+    cfg = config_with_two_windows(File.join(@dir, 'never-exists'))
+    watcher = make_watcher(cfg)
+
+    watcher.tick
+    assert_empty @sent
+  ensure
+    Mxup::Runner.interrupt_delay = Mxup::Runner::DEFAULT_INTERRUPT_DELAY
+  end
+
+  def test_command_succeeding_after_failure_triggers_restart
+    Mxup::Runner.interrupt_delay = 0
+    path = File.join(@dir, 'token')   # absent at construction -> command fails
+    cfg  = config_with_two_windows(path)
+    watcher = make_watcher(cfg)
+
+    File.write(path, 'now-here')      # now the command succeeds with output
+    watcher.tick
+
+    assert_equal 2, @sent.size, 'both dependents should restart once output appears'
+  ensure
+    Mxup::Runner.interrupt_delay = Mxup::Runner::DEFAULT_INTERRUPT_DELAY
+  end
+end
+
+# ---------------------------------------------------------------------------
 # CLI — config resolution
 # ---------------------------------------------------------------------------
 
@@ -865,6 +1617,73 @@ class CLIConfigResolutionTest < Minitest::Test
                    File.realpath(resolve(file: nil, name: nil))
     end
   end
+
+  def test_local_dot_mxup_named_config_is_picked_up
+    local = File.join(@dir, '.mxup')
+    FileUtils.mkdir_p(local)
+    path = File.join(local, 'myproj.yml')
+    File.write(path, "session: s\nwindows:\n  w:\n    root: /tmp\n")
+
+    Dir.chdir(@dir) do
+      assert_equal File.realpath(path),
+                   File.realpath(resolve(
+                     file: nil,
+                     name: 'myproj',
+                     config_dir: File.join(@dir, 'empty-global')
+                   ))
+    end
+  end
+
+  def test_local_dot_mxup_takes_precedence_over_global
+    global = File.join(@dir, 'global')
+    FileUtils.mkdir_p(global)
+    File.write(File.join(global, 'myproj.yml'),
+               "session: g\nwindows:\n  w:\n    root: /tmp\n")
+
+    local_dir = File.join(@dir, '.mxup')
+    FileUtils.mkdir_p(local_dir)
+    local_path = File.join(local_dir, 'myproj.yml')
+    File.write(local_path, "session: l\nwindows:\n  w:\n    root: /tmp\n")
+
+    Dir.chdir(@dir) do
+      assert_equal File.realpath(local_path),
+                   File.realpath(resolve(file: nil, name: 'myproj', config_dir: global))
+    end
+  end
+
+  def test_sole_config_in_local_dot_mxup_is_picked_up
+    local = File.join(@dir, '.mxup')
+    FileUtils.mkdir_p(local)
+    path = File.join(local, 'only.yml')
+    File.write(path, "session: s\nwindows:\n  w:\n    root: /tmp\n")
+
+    Dir.chdir(@dir) do
+      assert_equal File.realpath(path),
+                   File.realpath(resolve(
+                     file: nil,
+                     name: nil,
+                     config_dir: File.join(@dir, 'empty-global')
+                   ))
+    end
+  end
+
+  def test_mxup_yml_in_cwd_wins_over_sole_local_dot_mxup
+    bare = write_yaml("session: bare\nwindows:\n  w:\n    root: /tmp\n", name: 'mxup.yml')
+
+    local = File.join(@dir, '.mxup')
+    FileUtils.mkdir_p(local)
+    File.write(File.join(local, 'only.yml'),
+               "session: only\nwindows:\n  w:\n    root: /tmp\n")
+
+    Dir.chdir(@dir) do
+      assert_equal File.realpath(bare),
+                   File.realpath(resolve(
+                     file: nil,
+                     name: nil,
+                     config_dir: File.join(@dir, 'empty-global')
+                   ))
+    end
+  end
 end
 
 # ---------------------------------------------------------------------------
@@ -880,6 +1699,31 @@ class ConstantsTest < Minitest::Test
     %w[node java sleep gradle ruby python].each do |cmd|
       refute_includes Mxup::SHELLS, cmd
     end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Tmux.run! — strict command runner; surfaces tmux's stderr on failure
+# ---------------------------------------------------------------------------
+
+class TmuxRunTest < Minitest::Test
+  def test_returns_true_when_the_command_succeeds
+    assert_equal true, Mxup::Tmux.run!('noop', 'true')
+  end
+
+  def test_raises_with_action_and_stderr_when_the_command_fails
+    err = assert_raises(Mxup::Tmux::Error) do
+      Mxup::Tmux.run!('split-window', %(sh -c 'echo "pane too small" >&2; exit 1'))
+    end
+    assert_match(/split-window failed/, err.message)
+    assert_match(/pane too small/,      err.message)
+  end
+
+  def test_raises_without_a_trailing_separator_when_there_is_no_output
+    err = assert_raises(Mxup::Tmux::Error) do
+      Mxup::Tmux.run!('select-pane', 'false')
+    end
+    assert_equal 'tmux select-pane failed', err.message
   end
 end
 
@@ -1151,6 +1995,35 @@ class StatusViewTest < Minitest::Test
 
     out, = capture_io { runner.status(lines: 2) }
     refute_includes out, 'profile:'
+  end
+
+  def test_truncates_long_running_command_to_status_max
+    long_cmd = 'x' * 300
+    Mxup::ProcessProbe.stub(:leaf_pid, 9999) do
+      Mxup::ProcessProbe.stub(:ps_field, lambda { |_pid, field|
+        case field
+        when 'args' then long_cmd
+        when 'etime' then '00:01'
+        when 'lstart' then 'Jan 1 00:00:00 2000'
+        else nil
+        end
+      }) do
+        stub_running(panes: [pane(name: 'w', fg_cmd: 'java', pid: 9999)])
+        runner = runner_for(<<~YAML)
+          windows:
+            w: { root: /tmp, command: sleep 600 }
+        YAML
+
+        out, = capture_io { runner.status(lines: 2) }
+        m = out.match(/^(\s*)command: (.+)$/)
+        assert m, 'expected command: line'
+        shown = m[2]
+        assert_equal Mxup::StatusView::STATUS_COMMAND_MAX, shown.length
+        assert_operator long_cmd.length, :>, shown.length
+        assert shown.end_with?('...'), 'expected ellipsis when truncated'
+        refute_includes shown, long_cmd
+      end
+    end
   end
 
   def test_surfaces_content_that_scrolled_past_the_lines_window

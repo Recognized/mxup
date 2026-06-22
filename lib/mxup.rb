@@ -9,6 +9,7 @@
 #
 # Internals are organised into focused modules under lib/mxup/:
 #   Config / Window / PaneGroup / WaitSpec   — pure data
+#   EnvFile                                  — required_env validation + .env scaffolding
 #   Tmux                                     — thin tmux(1) wrapper
 #   Launcher                                 — per-window launcher scripts
 #   PaneResolver                             — logical-name → tmux target
@@ -16,6 +17,7 @@
 #   LayoutManager                            — layout switching (flatten + regroup)
 #   StatusView                               — `status` rendering
 #   ExecRunner                               — `exec` with marker + timeout
+#   Watcher / Restarter                      — live_env command-output daemon
 #   GracefulStop                             — cooperative SIGINT-then-wait
 #   ProcessProbe                             — pane → real leaf process info
 #   Runner                                   — facade delegating to the above
@@ -24,12 +26,14 @@
 require_relative 'mxup/version'
 
 module Mxup
-  CONFIG_DIR   = File.expand_path('~/.config/mxup')
-  RUNTIME_DIR  = File.expand_path('~/.local/share/mxup')
-  SHELLS       = %w[zsh bash sh fish dash].freeze
+  CONFIG_DIR        = File.expand_path('~/.config/mxup')
+  LOCAL_CONFIG_DIR  = '.mxup'
+  RUNTIME_DIR       = File.expand_path('~/.local/share/mxup')
+  SHELLS            = %w[zsh bash sh fish dash].freeze
 end
 
 require_relative 'mxup/config'
+require_relative 'mxup/env_file'
 require_relative 'mxup/tmux'
 require_relative 'mxup/launcher'
 require_relative 'mxup/process_probe'
@@ -39,5 +43,6 @@ require_relative 'mxup/layout_manager'
 require_relative 'mxup/reconciler'
 require_relative 'mxup/status_view'
 require_relative 'mxup/exec_runner'
+require_relative 'mxup/watcher'
 require_relative 'mxup/runner'
 require_relative 'mxup/cli'

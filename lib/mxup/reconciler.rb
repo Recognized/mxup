@@ -220,6 +220,13 @@ module Mxup
       group.window_names.drop(1).each_with_index do |wn, i|
         win = @config.window_by_name(wn)
         Tmux.split_window(@session, group.name, win.root, target_pane: i)
+        # Re-tile after every split. Splitting always halves the most recent
+        # pane, so without rebalancing the panes pile into an ever-shrinking
+        # region; past ~4 panes tmux refuses the split as the target is too
+        # small. The skipped pane then surfaces downstream as the confusing
+        # "can't find pane N" error. Re-tiling keeps every pane large enough
+        # to split again.
+        Tmux.select_layout(@session, group.name, 'tiled')
       end
 
       Tmux.select_layout(@session, group.name, group.split)

@@ -35,6 +35,7 @@ module Mxup
       require_env!
       reconciler.up
       ensure_watcher unless @dry_run
+      $stdout.puts "Attach with: tmux attach -t #{@session}" unless @dry_run
     end
 
     def status(lines:)

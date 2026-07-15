@@ -52,49 +52,33 @@ module Mxup
     # Build (but don't write) the shell text for a window's launcher script.
     # Exposed for inspection/tests; production callers use #write_all.
     def build_script(window)
-      sections = []
-      sections << "# mxup launcher for #{window.name}"
-      sections << "cd #{Shellwords.escape(window.root)}"
+      compose(
+        ["# mxup launcher for #{window.name}"],
+        cd_lines(window),
+        required_env_lines,
+        setup_lines,
+        wait_lines(window),
+        live_env_lines(window),
+        env_lines(window),
+        command_lines(window.command)
+      )
+    end
 
-      # Required env vars: source the (already-validated) env file so every
-      # window inherits the values. Done before setup/command so they can
-      # reference them. `set -a` auto-exports each assignment to children.
-      if @config.required_env.any?
-        sections << ''
-        path = Shellwords.escape(@config.env_file_path)
-        sections << "set -a; [ -f #{path} ] && . #{path}; set +a"
-      end
-
-      if @config.setup && !@config.setup.empty?
-        sections << ''
-        @config.setup.split("\n").each { |l| sections << l }
-      end
-
-      if window.wait_for
-        sections << ''
-        sections.concat(build_wait_block(window.wait_for))
-      end
-
-      if window.live_env.any?
-        sections << ''
-        dir = Shellwords.escape(@config.live_env_dir)
-        window.live_env.each do |var|
-          command = @config.live_env.fetch(var)
-          sections << %(export #{var}="$({ cd #{dir} && #{command}; } 2>/dev/null)")
-        end
-      end
-
-      if window.env.any?
-        sections << ''
-        window.env.each { |k, v| sections << "export #{k}=#{Shellwords.escape(v)}" }
-      end
-
-      if window.command && !window.command.empty?
-        sections << ''
-        sections << window.command
-      end
-
-      sections.join("\n") + "\n"
+    # Build the shell text for one of a window's named `commands`. It mirrors
+    # the launcher's environment (root, required_env, setup, live_env, env) but
+    # runs the given one-off command instead of the window's main command, and
+    # omits the wait_for readiness gate (that guards the long-running command,
+    # not arbitrary tasks). Meant to be run as a subprocess, not sent to tmux.
+    def build_command_script(window, command)
+      compose(
+        ["# mxup command for #{window.name}"],
+        cd_lines(window),
+        required_env_lines,
+        setup_lines,
+        live_env_lines(window),
+        env_lines(window),
+        command_lines(command)
+      )
     end
 
     # Shell snippet (array of lines) implementing a wait_for check.
@@ -128,6 +112,62 @@ module Mxup
     end
 
     private
+
+    # Join the section line-arrays into one script. Each helper returns [] when
+    # its section is absent, or a leading '' followed by its lines when present,
+    # so blank-line separators fall out naturally.
+    def compose(*sections)
+      sections.flatten(1).join("\n") + "\n"
+    end
+
+    def cd_lines(window)
+      ["cd #{Shellwords.escape(window.root)}"]
+    end
+
+    # Required env vars: source the (already-validated) env file so every
+    # window inherits the values. Done before setup/command so they can
+    # reference them. `set -a` auto-exports each assignment to children.
+    def required_env_lines
+      return [] unless @config.required_env.any?
+      path = Shellwords.escape(@config.env_file_path)
+      ['', "set -a; [ -f #{path} ] && . #{path}; set +a"]
+    end
+
+    def setup_lines
+      return [] unless @config.setup && !@config.setup.empty?
+      ['', *@config.setup.split("\n")]
+    end
+
+    def wait_lines(window)
+      return [] unless window.wait_for
+      ['', *build_wait_block(window.wait_for)]
+    end
+
+    def live_env_lines(window)
+      return [] unless window.live_env.any?
+      dir = Shellwords.escape(@config.live_env_dir)
+      exports = window.live_env.map do |var|
+        command = @config.live_env.fetch(var)
+        # This launcher is sourced by the pane's interactive shell (often
+        # zsh), whose quoting/word-splitting rules differ from sh's. Rather
+        # than embed the raw command — and have that shell mangle its quotes —
+        # ship it as an opaque base64 blob and decode+run it under a fixed
+        # `sh`. Only [A-Za-z0-9+/=] ever travels through the outer shell.
+        encoded = [command].pack('m0')
+        %(export #{var}="$({ cd #{dir} && echo #{encoded} | base64 -d | sh; } 2>/dev/null)")
+      end
+      ['', *exports]
+    end
+
+    def env_lines(window)
+      return [] unless window.env.any?
+      ['', *window.env.map { |k, v| "export #{k}=#{Shellwords.escape(v)}" }]
+    end
+
+    def command_lines(command)
+      return [] unless command && !command.empty?
+      ['', command]
+    end
 
     def content?(window)
       @config.required_env.any? ||

@@ -125,6 +125,7 @@ Per window:
 | `command` | no | Command to run. Omit for an interactive shell. |
 | `env` | no | Map of environment variables to export |
 | `wait_for` | no | Readiness check to pass before running command (see below) |
+| `commands` | no | Map of named one-off commands runnable via `mxup <config> <window>:<name>` (see [Named commands](#named-commands-mxup-configwindowname)) |
 
 ### Wait-for checks
 
@@ -420,6 +421,7 @@ graceful-stop dance), then brings the new profile up from a clean slate.
 | `mxup target [name:]<window>` | Print the tmux target (`session:window.pane`) for a logical window |
 | `mxup target [name]` | Print targets for every declared window (tab-separated) |
 | `mxup exec -t [name:]<window> "<cmd>"` | Run `<cmd>` in a pane, wait for completion, print output, exit with its status |
+| `mxup [name] <window>:<command>` | Run a window's named `command` in a copy of its environment, streaming output to your shell |
 
 ### Flags
 
@@ -471,6 +473,39 @@ command won't kill the pane's interactive shell. By default `exec` refuses to
 send to a pane that's currently running a non-shell process — pass `--force`
 to override. Use `--timeout N` to avoid hanging indefinitely on a runaway
 command (exits 124 on timeout).
+
+### Named commands (`mxup <config> <window>:<name>`)
+
+A window can declare named one-off commands under `commands`. These are handy
+for build/test/lint chores that share a window's working directory and
+environment but shouldn't be baked into its long-running `command`:
+
+```yaml
+windows:
+  air-backend:
+    root: backend
+    command: ./start-server.sh
+    env:
+      APP_ENV: dev
+    commands:
+      rebuild: ./gradlew build
+      test: ./gradlew test
+```
+
+Run one with:
+
+```bash
+mxup air-dev air-backend:rebuild      # config name is optional if it resolves implicitly
+mxup air-backend:test
+```
+
+Unlike `mxup exec`, a named command does **not** run inside the live tmux
+pane. It executes in a *copy* of that window's environment — the same `root`,
+`setup` snippet, `live_env`, and `env` — as a local subprocess, streaming its
+output straight to the calling shell and exiting with the command's own return
+code. Because it never touches the running pane, it works whether or not the
+session is up, and won't disturb the long-running process. (The window's
+`wait_for` readiness gate is skipped; it guards the main command, not chores.)
 
 ## Reconciliation
 

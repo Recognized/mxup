@@ -66,6 +66,14 @@ windows:
       APP_ENV: development
       DATABASE_URL: postgres://localhost/myapp_dev
     command: ./gradlew run
+    # Named one-off chores that share this window's dir + env. Run them without
+    # disturbing the server: `mxup myapp-dev api:rebuild` (streams to your
+    # shell, exits with the command's own status; works even if the session is
+    # down). The window's wait_for gate is skipped for these.
+    commands:
+      rebuild: ./gradlew build
+      test: ./gradlew test
+      migrate: ./gradlew flywayMigrate
 
   worker:
     root: worker

@@ -104,7 +104,42 @@ module Mxup
                       force: force, quiet: quiet)
     end
 
+    # Run a window's named command (`mxup <config> <window>:<name>`) in a copy
+    # of that window's environment, streaming its output to the calling shell
+    # and exiting with its return code. Does not touch the live tmux pane, so
+    # it works whether or not the session is up.
+    def run_command(window_name, command_name)
+      win = @config.window_by_name(window_name) ||
+            abort("Window '#{window_name}' not found in config.")
+
+      command = win.commands[command_name] || abort(unknown_command_message(win, command_name))
+
+      script = launcher.build_command_script(win, command)
+
+      if @dry_run
+        $stdout.puts "[dry-run] Would run #{window_name}:#{command_name} in #{win.root}:"
+        $stdout.puts command
+        return
+      end
+
+      exit(run_script(script))
+    end
+
     private
+
+    def unknown_command_message(win, command_name)
+      available = win.commands.keys
+      list = available.empty? ? '(none defined)' : available.join(', ')
+      "Window '#{win.name}' has no command '#{command_name}'. Available: #{list}"
+    end
+
+    # Execute a generated script through the user's shell, inheriting stdio so
+    # output streams live to the caller. Returns the child's exit status.
+    def run_script(script)
+      shell = ENV['SHELL'] || '/bin/sh'
+      system(shell, '-c', script)
+      $?.exitstatus || 1
+    end
 
     # --- required env gate -------------------------------------------------
 

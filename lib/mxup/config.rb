@@ -2,6 +2,7 @@
 
 require 'yaml'
 require 'set'
+require_relative 'env_file'
 
 module Mxup
   # Parsed mxup YAML config. Pure data; no tmux or filesystem side effects.
@@ -14,7 +15,7 @@ module Mxup
   # about profiles.
   class Config
     KNOWN_TOP_LEVEL_KEYS    = %w[session setup root live_env required_env windows layouts profiles default_profile].freeze
-    KNOWN_WINDOW_KEYS       = %w[root command env wait_for live_env].freeze
+    KNOWN_WINDOW_KEYS       = %w[root command env wait_for live_env commands].freeze
     KNOWN_LAYOUT_GROUP_KEYS = %w[panes split].freeze
     KNOWN_PROFILE_KEYS      = %w[setup root layouts live_env windows].freeze
 
@@ -28,11 +29,12 @@ module Mxup
       resolve_profile!(raw, profile)
       @session      = raw.fetch('session')
       @setup        = raw['setup']&.strip
-      @root         = resolve_root(raw['root'], path)
       @live_env_dir = config_base_dir(path)
       @live_env     = parse_live_env(raw['live_env'])
       @required_env = parse_required_env(raw['required_env'])
       @env_file_path = env_file_path_for(path)
+      load_env_file_into_env!
+      @root         = resolve_root(raw['root'], path)
       @windows      = parse_windows(raw.fetch('windows'))
       validate_window_live_env!
       @layouts, @layout_names = parse_layouts(raw['layouts'])
@@ -157,11 +159,12 @@ module Mxup
       end
     end
 
-    # Shallow merge with a special case: `env` is itself a hash that should
-    # be merged (so a profile can tweak one key without redeclaring the rest).
+    # Shallow merge with a special case: `env` and `commands` are themselves
+    # hashes that should be merged (so a profile can tweak one key without
+    # redeclaring the rest).
     def merge_window(base, override)
       base.merge(override) do |key, base_val, prof_val|
-        if key == 'env' && base_val.is_a?(Hash) && prof_val.is_a?(Hash)
+        if %w[env commands].include?(key) && base_val.is_a?(Hash) && prof_val.is_a?(Hash)
           base_val.merge(prof_val)
         else
           prof_val
@@ -179,8 +182,30 @@ module Mxup
           command:  opts['command']&.strip,
           env:      opts['env'] || {},
           wait_for: WaitSpec.parse(opts['wait_for']),
-          live_env: Array(opts['live_env']).map(&:to_s)
+          live_env: Array(opts['live_env']).map(&:to_s),
+          commands: parse_window_commands(opts['commands'], name)
         )
+      end
+    end
+
+    # Per-window named commands: { name => shell command }. Each is a one-off
+    # task runnable via `mxup <config> <window>:<name>`. It executes in a copy
+    # of the window's environment (root, setup, live_env, env) with its output
+    # streamed to the calling shell — it does not touch the live tmux pane.
+    def parse_window_commands(raw, window_name)
+      return {} if raw.nil?
+      unless raw.is_a?(Hash)
+        raise ArgumentError,
+              "window '#{window_name}': commands must be a map of NAME => command, " \
+              "got #{raw.class}"
+      end
+
+      raw.each_with_object({}) do |(name, command), acc|
+        if command.nil? || command.to_s.strip.empty?
+          raise ArgumentError,
+                "window '#{window_name}': command '#{name}' must specify a shell command"
+        end
+        acc[name.to_s] = command.to_s.strip
       end
     end
 
@@ -253,6 +278,26 @@ module Mxup
       return nil unless raw_root
       expanded = expand_env_vars(raw_root.to_s, 'root')
       File.expand_path(expanded, config_base_dir(config_path))
+    end
+
+    # Merge the config's `.env` file into the process environment so that
+    # `$VAR` references in `root:` fields resolve from the same place the
+    # `required_env` gate validates — otherwise a value the user filled into
+    # the scaffolded `.env` file would be invisible here (it is only sourced
+    # inside each tmux pane) and root expansion would fail with "not set".
+    #
+    # The live shell environment wins: a var already exported (e.g. via
+    # direnv) is never overwritten. Blank file values are skipped so the
+    # required_env gate can still report them as missing rather than letting
+    # an empty path silently resolve against the wrong base.
+    def load_env_file_into_env!
+      return if @required_env.empty?
+      return unless File.exist?(@env_file_path)
+
+      EnvFile.new(self).parse.each do |key, value|
+        next if value.nil? || value.strip.empty?
+        ENV[key] ||= value
+      end
     end
 
     # Substitute $VAR and ${VAR} references from the process environment.
@@ -334,7 +379,7 @@ module Mxup
     end
   end
 
-  Window      = Struct.new(:name, :root, :command, :env, :wait_for, :live_env, keyword_init: true)
+  Window      = Struct.new(:name, :root, :command, :env, :wait_for, :live_env, :commands, keyword_init: true)
   PaneGroup   = Struct.new(:name, :window_names, :split,           keyword_init: true)
   RequiredVar = Struct.new(:name, :description,                    keyword_init: true)
 

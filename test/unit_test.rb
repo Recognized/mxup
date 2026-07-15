@@ -333,6 +333,54 @@ class ConfigTest < Minitest::Test
     assert_match(/MXUP_TEST_MISSING/, err.message)
   end
 
+  def test_env_file_value_supplies_root_expansion
+    ENV.delete('MXUP_TEST_REPO')
+    path = write_yaml(<<~YAML, name: 'app.yml')
+      session: s
+      required_env: [MXUP_TEST_REPO]
+      windows:
+        w: { root: $MXUP_TEST_REPO/sub }
+    YAML
+    File.write(File.join(@dir, 'app.env'), "MXUP_TEST_REPO=/srv/ultimate\n")
+
+    config = Mxup::Config.new(path)
+    assert_equal '/srv/ultimate/sub', config.windows.first.root
+  ensure
+    ENV.delete('MXUP_TEST_REPO')
+  end
+
+  def test_shell_env_wins_over_env_file_for_root_expansion
+    ENV['MXUP_TEST_REPO'] = '/from/shell'
+    path = write_yaml(<<~YAML, name: 'app.yml')
+      session: s
+      required_env: [MXUP_TEST_REPO]
+      windows:
+        w: { root: $MXUP_TEST_REPO }
+    YAML
+    File.write(File.join(@dir, 'app.env'), "MXUP_TEST_REPO=/from/file\n")
+
+    config = Mxup::Config.new(path)
+    assert_equal '/from/shell', config.windows.first.root
+  ensure
+    ENV.delete('MXUP_TEST_REPO')
+  end
+
+  def test_blank_env_file_value_still_raises_unset_for_root
+    ENV.delete('MXUP_TEST_REPO')
+    path = write_yaml(<<~YAML, name: 'app.yml')
+      session: s
+      required_env: [MXUP_TEST_REPO]
+      windows:
+        w: { root: $MXUP_TEST_REPO }
+    YAML
+    File.write(File.join(@dir, 'app.env'), "MXUP_TEST_REPO=\n")
+
+    err = assert_raises(ArgumentError) { Mxup::Config.new(path) }
+    assert_match(/MXUP_TEST_REPO/, err.message)
+  ensure
+    ENV.delete('MXUP_TEST_REPO')
+  end
+
   def test_profile_can_override_top_level_root
     path = write_yaml(<<~YAML)
       session: s
@@ -583,6 +631,60 @@ class ConfigTest < Minitest::Test
     config = Mxup::Config.new(path)
     assert_equal File.join(File.dirname(path), 'myapp-dev.env'), config.env_file_path
   end
+
+  # --- named commands ---------------------------------------------------
+
+  def test_commands_default_to_empty_hash
+    config = make_config(<<~YAML)
+      session: s
+      windows:
+        w: { root: /tmp }
+    YAML
+    assert_equal({}, config.windows.first.commands)
+  end
+
+  def test_named_commands_are_parsed_and_stripped
+    win = make_config(<<~YAML).windows.first
+      session: s
+      windows:
+        backend:
+          root: /tmp
+          command: ./server
+          commands:
+            rebuild: "  ./gradlew build  "
+            test: ./gradlew test
+    YAML
+    assert_equal './gradlew build', win.commands['rebuild']
+    assert_equal './gradlew test',  win.commands['test']
+  end
+
+  def test_named_command_without_a_value_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        windows:
+          w:
+            root: /tmp
+            commands:
+              rebuild:
+      YAML
+    end
+    assert_match(/window 'w'/, err.message)
+    assert_match(/rebuild/,    err.message)
+  end
+
+  def test_commands_must_be_a_map
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML)
+        session: s
+        windows:
+          w:
+            root: /tmp
+            commands: [rebuild]
+      YAML
+    end
+    assert_match(/commands must be a map/, err.message)
+  end
 end
 
 # ---------------------------------------------------------------------------
@@ -821,6 +923,28 @@ class ConfigProfilesTest < Minitest::Test
     assert_equal %w[solo],                config.layout_names
     assert_equal 'solo',                  config.default_layout
     assert_equal %w[a],                   config.groups_for('solo').first.window_names
+  end
+
+  def test_profile_merges_window_named_commands
+    config = make_config(<<~YAML, profile: 'staging')
+      session: s
+      windows:
+        w:
+          root: /tmp
+          commands:
+            rebuild: ./build
+            test: ./test
+      profiles:
+        local: {}
+        staging:
+          windows:
+            w:
+              commands:
+                rebuild: ./build --staging
+    YAML
+    win = config.windows.first
+    assert_equal './build --staging', win.commands['rebuild'], 'overridden per key'
+    assert_equal './test',            win.commands['test'],    'untouched key inherited'
   end
 end
 
@@ -1118,7 +1242,8 @@ class LauncherTest < Minitest::Test
           command: ./run
     YAML
     assert_includes script, 'export GRAZIE_TOKEN="$({ cd '
-    assert_includes script, '&& cat ~/.grazie-token; } 2>/dev/null)"'
+    encoded = ['cat ~/.grazie-token'].pack('m0')
+    assert_includes script, "&& echo #{encoded} | base64 -d | sh; } 2>/dev/null)\""
     assert_includes script, 'export APP_ENV=dev'
     assert script.index('GRAZIE_TOKEN=') < script.index('APP_ENV='),
            'live_env should be exported before regular env so env can reference it'
@@ -1138,7 +1263,9 @@ class LauncherTest < Minitest::Test
     config   = Mxup::Config.new(path)
     launcher = Mxup::Launcher.new(config, runtime_root: File.join(@dir, 'runtime'))
     script   = launcher.build_script(config.windows.first)
-    assert_includes script, %(cd #{Shellwords.escape(File.dirname(path))} && cat token)
+    encoded  = ['cat token'].pack('m0')
+    assert_includes script,
+                    %(cd #{Shellwords.escape(File.dirname(path))} && echo #{encoded} | base64 -d | sh)
   end
 
   def test_launcher_script_is_written_for_window_with_only_live_env
@@ -1187,6 +1314,68 @@ class LauncherTest < Minitest::Test
     YAML
     refute_equal '', launcher.command_for(config.windows.first),
                  'required_env alone should produce a launcher script'
+  end
+
+  # --- build_command_script (named commands) ----------------------------
+
+  def command_script_for(yaml, command_name, window_name = nil)
+    config, launcher = launcher_for(yaml)
+    win = window_name ? config.window_by_name(window_name) : config.windows.first
+    launcher.build_command_script(win, win.commands.fetch(command_name))
+  end
+
+  def test_command_script_reproduces_env_but_runs_the_named_command
+    script = command_script_for(<<~YAML, 'rebuild')
+      session: s
+      setup: |
+        direnv allow
+      windows:
+        w:
+          root: /tmp
+          env:
+            KEY: val
+          command: ./server
+          commands:
+            rebuild: ./gradlew build
+    YAML
+    assert_includes script, 'cd /tmp'
+    assert_includes script, 'direnv allow'
+    assert_includes script, 'export KEY=val'
+    assert_includes script, './gradlew build'
+    refute_includes script, './server', 'main command must not run'
+    assert script.index('export KEY=val') < script.index('./gradlew build'),
+           'env should be exported before the command'
+  end
+
+  def test_command_script_omits_wait_for
+    script = command_script_for(<<~YAML, 'rebuild')
+      session: s
+      windows:
+        w:
+          root: /tmp
+          wait_for: localhost:5432
+          command: ./server
+          commands:
+            rebuild: ./gradlew build
+    YAML
+    refute_includes script, 'nc -z', 'wait_for gate should be skipped for named commands'
+    assert_includes script, './gradlew build'
+  end
+
+  def test_command_script_includes_live_env
+    script = command_script_for(<<~YAML, 'rebuild')
+      session: s
+      live_env:
+        TOKEN: cat /tmp/token
+      windows:
+        w:
+          root: /tmp
+          live_env: [TOKEN]
+          commands:
+            rebuild: ./gradlew build
+    YAML
+    assert_includes script, 'export TOKEN="$({ cd '
+    assert_includes script, './gradlew build'
   end
 
   # --- build_wait_block by check type -----------------------------------
@@ -2176,5 +2365,89 @@ class RunnerProfileSwitchTest < Minitest::Test
     out, = capture_io { runner.up }
 
     refute_includes out, 'Switching profile'
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Runner#run_command — window named commands (`mxup <cfg> <window>:<name>`)
+# ---------------------------------------------------------------------------
+
+class RunnerRunCommandTest < Minitest::Test
+  include TestHelpers::TmpDir
+
+  def config_for
+    make_config(<<~YAML)
+      session: s
+      windows:
+        backend:
+          root: /tmp
+          command: ./server
+          commands:
+            ok: "exit 0"
+            fail: "exit 7"
+    YAML
+  end
+
+  def test_dry_run_reports_without_executing
+    runner = Mxup::Runner.new(config_for, dry_run: true)
+    out, = capture_io { runner.run_command('backend', 'ok') }
+    assert_includes out, '[dry-run] Would run backend:ok'
+    assert_includes out, 'exit 0'
+  end
+
+  def test_executes_and_propagates_exit_code
+    runner = Mxup::Runner.new(config_for)
+    ok = assert_raises(SystemExit) { runner.run_command('backend', 'ok') }
+    assert_equal 0, ok.status
+
+    bad = assert_raises(SystemExit) { runner.run_command('backend', 'fail') }
+    assert_equal 7, bad.status
+  end
+
+  def test_unknown_window_aborts
+    runner = Mxup::Runner.new(config_for)
+    err = assert_raises(SystemExit) { capture_io { runner.run_command('ghost', 'ok') } }
+    refute_equal 0, err.status
+  end
+
+  def test_unknown_command_aborts_and_lists_available
+    runner = Mxup::Runner.new(config_for)
+    _, errs = capture_io do
+      assert_raises(SystemExit) { runner.run_command('backend', 'nope') }
+    end
+    assert_match(/no command 'nope'/, errs)
+    assert_match(/Available: ok, fail/, errs)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# CLI — window:command spec parsing
+# ---------------------------------------------------------------------------
+
+class CLIWindowCommandTest < Minitest::Test
+  def spec(args)
+    Mxup::CLI.new.send(:window_command_spec, args)
+  end
+
+  def test_parses_config_and_window_command
+    assert_equal ['air-dev', 'air-backend', 'rebuild'],
+                 spec(['air-dev', 'air-backend:rebuild'])
+  end
+
+  def test_parses_window_command_without_config
+    assert_equal [nil, 'api', 'test'], spec(['api:test'])
+  end
+
+  def test_command_name_may_contain_further_colons
+    assert_equal [nil, 'api', 'db:migrate'], spec(['api:db:migrate'])
+  end
+
+  def test_returns_nil_without_a_colon_positional
+    assert_nil spec(['air-dev'])
+    assert_nil spec([])
+  end
+
+  def test_returns_nil_when_command_name_is_empty
+    assert_nil spec(['api:'])
   end
 end

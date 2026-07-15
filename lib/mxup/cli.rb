@@ -11,6 +11,14 @@ module Mxup
     def run(argv)
       args, options = parse(argv.dup)
       command       = extract_command(args)
+
+      # `mxup [config] <window>:<command>` — run a window's named command.
+      # Only in the default (no explicit command keyword) path; `restart`/
+      # `target` etc. keep their own `session:windows` colon syntax.
+      if command == 'up' && (spec = window_command_spec(args))
+        return run_window_command(spec, options)
+      end
+
       dispatch(command, args, options)
     end
 
@@ -64,6 +72,25 @@ module Mxup
       else
         abort "Unknown command: #{command}. Use: #{COMMANDS.join(', ')}"
       end
+    end
+
+    # Detect the `mxup [config] WINDOW:COMMAND` form. Returns
+    # [config_name, window, command_name] or nil. The colon-bearing positional
+    # is the window:command; any other positional is the config name.
+    def window_command_spec(args)
+      idx = args.index { |a| a.include?(':') }
+      return nil unless idx
+
+      window, command_name = args[idx].split(':', 2)
+      return nil if window.empty? || command_name.nil? || command_name.empty?
+
+      config_name = args.each_index.reject { |i| i == idx }.map { |i| args[i] }.first
+      [config_name, window, command_name]
+    end
+
+    def run_window_command(spec, options)
+      config_name, window_name, command_name = spec
+      build_runner(options, config_name).run_command(window_name, command_name)
     end
 
     def run_basic(command, args, options)

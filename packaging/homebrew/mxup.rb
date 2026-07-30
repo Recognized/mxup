@@ -10,13 +10,13 @@
 class Mxup < Formula
   desc "Declarative tmux session manager with reconciliation"
   homepage "https://github.com/Recognized/mxup"
-  url "https://github.com/Recognized/mxup/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "REPLACE_WITH_SHA256_OF_TARBALL"
+  url "https://github.com/Recognized/mxup/archive/refs/tags/v0.3.0.tar.gz"
+  sha256 "76984764178795a03c77bb1771d1cbff389c9e61134e7b2e82fb873f7fbe063c"
   license "MIT"
   head "https://github.com/Recognized/mxup.git", branch: "main"
 
   depends_on "tmux"
-  uses_from_macos "ruby"
+  depends_on "ruby"
 
   def install
     libexec.install "lib", "bin", "README.md", "LICENSE"

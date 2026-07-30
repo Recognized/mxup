@@ -38,6 +38,13 @@ jobs:
       - name: Run tests
         run: bundle exec rake test
 
+      # Build before publishing so packaging regressions (for example, an
+      # empty file list) fail this job rather than becoming a broken release.
+      - name: Build and inspect gem
+        run: |
+          bundle exec rake build
+          gem specification pkg/*.gem files --yaml
+
       - name: Publish to RubyGems (trusted publishing)
         uses: rubygems/release-gem@v1
 

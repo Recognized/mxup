@@ -28,13 +28,18 @@ Gem::Specification.new do |spec|
     'rubygems_mfa_required' => 'true'
   }
 
-  spec.files = Dir[
-    'lib/**/*.rb',
-    'bin/mxup',
-    'examples/**/*',
-    'README.md',
-    'LICENSE'
-  ]
+  # Keep paths in the package relative, but resolve the glob relative to this
+  # file. RubyGems may evaluate a gemspec with a different working directory;
+  # plain Dir[...] would then silently produce an almost-empty gem.
+  spec.files = Dir.chdir(__dir__) do
+    Dir[
+      'lib/**/*.rb',
+      'bin/mxup',
+      'examples/**/*',
+      'README.md',
+      'LICENSE'
+    ]
+  end
 
   spec.bindir      = 'bin'
   spec.executables = ['mxup']

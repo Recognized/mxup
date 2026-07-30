@@ -11,6 +11,7 @@ class PackagingTest < Minitest::Test
   PROJECT_ROOT = File.expand_path('..', __dir__)
   GEMSPEC = File.join(PROJECT_ROOT, 'mxup.gemspec')
   FORMULA = File.join(PROJECT_ROOT, 'packaging/homebrew/mxup.rb')
+  README = File.join(PROJECT_ROOT, 'README.md')
 
   def test_gemspec_file_list_does_not_depend_on_working_directory
     spec = Dir.chdir(@dir) { Gem::Specification.load(GEMSPEC) }
@@ -44,5 +45,14 @@ class PackagingTest < Minitest::Test
     assert_includes formula, "refs/tags/v#{Mxup::VERSION}.tar.gz"
     refute_includes formula, 'REPLACE_WITH_SHA256'
     assert_match(/sha256 "[0-9a-f]{64}"/, formula)
+  end
+
+  def test_readme_uses_current_homebrew_trust_flow
+    readme = File.read(README)
+
+    assert_includes readme, 'brew tap Recognized/mxup'
+    assert_includes readme, 'brew trust Recognized/mxup'
+    assert_includes readme, 'brew install mxup'
+    refute_includes readme, 'brew install Recognized/mxup/mxup'
   end
 end

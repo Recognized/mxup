@@ -6,19 +6,36 @@ Run `mxup up` any time — it creates what's missing, restarts what crashed, rem
 
 ## Install
 
-Requires `tmux` and Ruby 3.1+ (stdlib only — no runtime gem dependencies).
+### Homebrew (recommended on macOS)
+
+Current Homebrew versions require third-party taps to be added and trusted
+explicitly:
+
+```bash
+brew tap Recognized/mxup
+brew trust Recognized/mxup
+brew install mxup
+mxup --version
+```
+
+Homebrew installs the required `tmux` and Ruby versions automatically. If
+Homebrew reports that Xcode or the Command Line Tools are outdated, update
+them through System Settings or Apple Developer Downloads, then retry.
 
 ### RubyGems
 
+RubyGems installation requires Ruby 3.1+ and `tmux`:
+
 ```bash
+ruby --version
 gem install mxup
+mxup --version
 ```
 
-### Homebrew
-
-```bash
-brew install Recognized/mxup/mxup
-```
+The Ruby bundled with older macOS versions is too old. Install a current Ruby
+first (for example with `brew install ruby`). If installation succeeds but
+`mxup` is not found, add the executable directory shown by `gem environment`
+to your `PATH`.
 
 ### From source
 

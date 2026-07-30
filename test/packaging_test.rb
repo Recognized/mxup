@@ -41,7 +41,7 @@ class PackagingTest < Minitest::Test
     formula = File.read(FORMULA)
 
     assert_includes formula, 'depends_on "ruby"'
-    assert_match(%r{refs/tags/v\d+\.\d+\.\d+\.tar\.gz}, formula)
+    assert_includes formula, "refs/tags/v#{Mxup::VERSION}.tar.gz"
     refute_includes formula, 'REPLACE_WITH_SHA256'
     assert_match(/sha256 "[0-9a-f]{64}"/, formula)
   end

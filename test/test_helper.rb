@@ -30,8 +30,16 @@ module TestHelpers
 
     # Write YAML to a file in the scratch dir and return its path. File name
     # defaults to `test.yml`; pass :name to override.
-    def write_yaml(content, name: 'test.yml')
+    #
+    # `mxup_version` is prepended unless the content sets it, so the ~100 config
+    # literals across the suite don't each have to restate the current format
+    # version. Pass `pin_version: false` when a test needs a config that
+    # genuinely omits the key (i.e. one exercising the version gate itself).
+    def write_yaml(content, name: 'test.yml', pin_version: true)
       path = File.join(@dir, name)
+      if pin_version && !content.include?('mxup_version')
+        content = "mxup_version: '#{Gem::Version.new(Mxup::VERSION).segments.first}'\n#{content}"
+      end
       File.write(path, content)
       path
     end

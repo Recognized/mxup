@@ -2,8 +2,8 @@
 #
 # This is a showcase config — it exercises most mxup features (multiple
 # windows, wait_for probes, per-window env, alternative layouts, and
-# profiles that drop or override windows). Adapt the paths, commands,
-# and env vars to your own project.
+# combinable profiles). Adapt the paths, commands, and env vars to your
+# own project.
 #
 # Place your copy at ~/.config/mxup/myapp-dev.yml, then:
 #   mxup up myapp-dev
@@ -15,12 +15,21 @@
 #   mxup layout myapp-dev compact
 #   mxup up myapp-dev --layout=flat
 #
-# Switch profiles (tears down the current profile first):
-#   mxup up myapp-dev --profile=local     # default, everything on localhost
-#   mxup up myapp-dev --profile=staging   # frontend only, talks to hosted API
+# Select profiles (tears down a different live selection first):
+#   mxup up myapp-dev                          # the default_profile selection
+#   mxup up myapp-dev -p backend,frontend      # everything on localhost
+#   mxup up myapp-dev -p frontend-staging      # frontend only, hosted API
+#   mxup up myapp-dev -p backend -p scratch    # the flag is repeatable too
 #
 # Parameterize via env vars:
 #   DOCKER_PROFILES=core mxup up myapp-dev
+
+# The mxup major version this config's format targets. Required: a file
+# without it is read as the pre-1.0 format and refused. mxup runs the file
+# only if its own major matches; minor and patch don't matter, because the
+# major is bumped only when the config format breaks. Run `mxup migrations`
+# to see what each major changed and how to update a config.
+mxup_version: '1'
 
 session: myapp-dev
 
@@ -97,8 +106,8 @@ windows:
     wait_for:
       http: http://localhost:8080/health
       timeout: 60
-    env:
-      API_URL: http://localhost:8080
+    # API_URL is deliberately absent: each profile that selects this window
+    # supplies the backend it should talk to.
     command: pnpm run dev
 
   storybook:
@@ -126,16 +135,41 @@ layouts:
 
   flat: {}
 
-profiles:
-  # Everything runs locally via docker + ./gradlew run (the base config).
-  local: {}
+# Selection used when `--profile` is omitted. Without this, `mxup up` would
+# select only the first profile declared below.
+default_profile: [backend, frontend]
 
-  # Staging: skip local backends, point the frontend at the hosted API.
-  staging:
+# Profiles are additive slices of the `windows:` block above: each one lists
+# the windows it runs, and any number can be selected at once. A window no
+# selected profile lists simply doesn't start. Selecting two profiles that
+# override the same setting differently aborts with an explanation.
+profiles:
+  # Everything backend, running locally via docker + ./gradlew run.
+  backend:
     windows:
-      api: ~
-      worker: ~
-      scheduler: ~
+      docker: {}
+      api: {}
+      worker: {}
+      scheduler: {}
+
+  frontend:
+    windows:
+      frontend:
+        env:
+          API_URL: http://localhost:8080
+      storybook: {}
+
+  # The same frontend windows, pointed at the hosted API. Selecting this
+  # together with `frontend` collides — both set `frontend`'s API_URL, to
+  # different values — so pick one or the other.
+  frontend-staging:
+    windows:
       frontend:
         env:
           API_URL: https://api.staging.example.com
+      storybook: {}
+
+  # Add-on slice: composes with any of the above.
+  scratch:
+    windows:
+      scratch: {}

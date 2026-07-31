@@ -42,6 +42,7 @@ mxup restart [name]                # restart all windows
 mxup layout [name] <layout>        # switch layout, preserves running PIDs
 mxup target [name:]<window>        # print tmux target for a logical name
 mxup exec -t <target> "<cmd>"      # run + wait + capture output + exit rc
+mxup migrations                    # what each major changed in the config format
 ```
 
 Flags:
@@ -49,7 +50,7 @@ Flags:
 - `-f <path>` — explicit config path.
 - `--dry-run` — preview without changes.
 - `--layout NAME` — layout override for `up`.
-- `-p` / `--profile NAME` — for `up` / `status` / `restart`; auto-tears down a live session running under a different profile.
+- `-p` / `--profile NAME` — for `up` / `status` / `restart`; repeatable and comma-separated (`-p a,b`), auto-tears down a live session running under a different selection.
 - `--timeout N`, `--force`, `-q` — for `exec`.
 
 ## Editing an mxup config
@@ -60,10 +61,13 @@ See [reference.md](reference.md) for the full config shape. Key rules when editi
 - A window without `command` is an interactive shell (useful for scratch panes).
 - Changing `wait_for`, `env`, or `command` takes effect on the next `mxup restart <window>` or `mxup up` *after the pane goes idle* — `up` alone won't restart a still-running healthy process. After editing, remind the user to restart the affected window (or do it yourself when appropriate).
 - `required_env` gates `mxup up`: vars listed there must hold a value in `<config-name>.env` (next to the config) or `up` scaffolds that file and aborts until they're filled in. Suggest git-ignoring `*.env`. See [reference.md](reference.md#required-env-vars).
+- `mxup_version` declares the mxup **major** the config targets (`mxup_version: '1'`) and is effectively required: a config omitting it is read as the pre-1.0 format and refused by 1.x. It runs only if the running major matches — minor and patch are free, since mxup bumps its major only when the config format breaks. Don't raise it for ordinary edits; only a config-format break warrants a new major. When a user's config is rejected, `mxup migrations` prints what changed and how to fix it.
 
 ## Profiles
 
-- Only one profile of a group may be live at a time.
-- `mxup up -p X` while profile `Y` is running triggers a `down` of `Y` first.
+- Profiles are **additive**: the base `windows:` block is a catalog, and each profile lists the windows it runs. Any number may be selected at once (`-p a,b`); the live set is their union. A window no selected profile lists does not start.
+- `{}` includes a window as declared; a non-empty block includes it with per-key overrides; `~` is an explicit veto.
+- Selected profiles must agree. Same window from two profiles is fine, as is the same key set to the same value; a differing value for one key — or a veto against another profile's include — aborts with a collision report naming both profiles.
+- One selection of a group may be live at a time. `mxup up -p X` while a different selection is running triggers a `down` first; the same set in a different order is not a switch.
 - Profiles share the top-level `session` name; overriding `session` from a profile is an error.
-- `mxup status` shows the active profile in the header.
+- `mxup status` shows the live selection in the header.

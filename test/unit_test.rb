@@ -211,6 +211,7 @@ class ConfigTest < Minitest::Test
     FileUtils.mkdir_p(dot_mxup)
     path = File.join(dot_mxup, 'dev.yml')
     File.write(path, <<~YAML)
+      mxup_version: '1'
       session: s
       root: .
       windows:
@@ -388,17 +389,19 @@ class ConfigTest < Minitest::Test
       windows:
         w: { root: api }
       profiles:
-        local:   {}
+        local:
+          windows: { w: {} }
         staging:
           root: ./staging
+          windows: { w: {} }
     YAML
     base_dir = File.dirname(path)
 
-    local = Mxup::Config.new(path, profile: 'local')
+    local = Mxup::Config.new(path, profiles: 'local')
     assert_equal File.expand_path('local',     base_dir), local.root
     assert_equal File.expand_path('local/api', base_dir), local.windows.first.root
 
-    staging = Mxup::Config.new(path, profile: 'staging')
+    staging = Mxup::Config.new(path, profiles: 'staging')
     assert_equal File.expand_path('staging',     base_dir), staging.root
     assert_equal File.expand_path('staging/api', base_dir), staging.windows.first.root
   end
@@ -688,6 +691,171 @@ class ConfigTest < Minitest::Test
 end
 
 # ---------------------------------------------------------------------------
+# Config — mxup_version gate
+# ---------------------------------------------------------------------------
+
+class ConfigMxupVersionTest < Minitest::Test
+  include TestHelpers::TmpDir
+
+  # Writes the config verbatim — no `mxup_version` is injected, so this class
+  # controls the key (including omitting it) exactly as a user's file would.
+  def config_with(version_line, extra = '')
+    path = write_yaml(<<~YAML, pin_version: false)
+      #{version_line}
+      session: s
+      windows:
+        w: { root: /tmp, command: base }
+      #{extra}
+    YAML
+    Mxup::Config.new(path)
+  end
+
+  # The major mxup is currently on, e.g. 1 for 1.0.0.
+  def running_major
+    Gem::Version.new(Mxup::VERSION).segments.first
+  end
+
+  # Run a block with a stubbed Mxup::VERSION. Needed to exercise both
+  # mismatch directions: mxup is on major 0, so no *lower* major exists.
+  def with_mxup_version(fake)
+    original = Mxup::VERSION
+    Mxup.send(:remove_const, :VERSION)
+    Mxup.const_set(:VERSION, fake)
+    yield
+  ensure
+    Mxup.send(:remove_const, :VERSION)
+    Mxup.const_set(:VERSION, original)
+  end
+
+  def test_absent_mxup_version_is_read_as_major_0
+    with_mxup_version('1.0.0') do
+      err = assert_raises(ArgumentError) { config_with('') }
+      assert_match(/declares no mxup_version/,            err.message)
+      assert_match(/read as the mxup 0\.x config format/,  err.message)
+      assert_match(/mxup 1\.x changed the config format/,  err.message)
+      assert_match(/mxup migrations/, err.message,
+                   'the gate should point at the migration guide')
+    end
+  end
+
+  def test_absent_mxup_version_is_fine_on_major_0
+    with_mxup_version('0.9.9') do
+      assert_equal 's', config_with('').session
+    end
+  end
+
+  def test_exactly_the_running_version_is_fine
+    assert_equal 's', config_with("mxup_version: '#{Mxup::VERSION}'").session
+  end
+
+  def test_bare_major_is_fine
+    assert_equal 's', config_with("mxup_version: '#{running_major}'").session
+    assert_equal 's', config_with("mxup_version: #{running_major}").session
+  end
+
+  def test_any_minor_or_patch_on_the_running_major_is_fine
+    %W['#{running_major}.0' '#{running_major}.0.0'
+       '#{running_major}.99' '#{running_major}.99.99'].each do |v|
+      assert_equal 's', config_with("mxup_version: #{v}").session,
+                   "#{v} shares the running major and should be accepted"
+    end
+  end
+
+  def test_newer_major_aborts_with_an_update_hint
+    with_mxup_version('1.4.2') do
+      err = assert_raises(ArgumentError) { config_with("mxup_version: '2.0.0'") }
+      assert_match(/targets the mxup 2\.x config format/, err.message)
+      assert_match(/mxup 1\.4\.2 is running/,             err.message)
+      assert_match(/brew upgrade mxup/, err.message)
+      assert_match(/gem update mxup/,   err.message)
+    end
+  end
+
+  def test_older_major_aborts_and_suggests_migrating_the_config
+    with_mxup_version('2.1.0') do
+      err = assert_raises(ArgumentError) { config_with("mxup_version: '1.7.3'") }
+      assert_match(/targets the mxup 1\.x config format/,   err.message)
+      assert_match(/mxup 2\.x changed the config format/,   err.message)
+      assert_match(/mxup migrations/,                       err.message)
+      assert_match(/set mxup_version to\n?\s*'2'/,          err.message)
+      assert_match(/gem install mxup -v '~> 1\.0'/,         err.message)
+    end
+  end
+
+  # Majors compare numerically, not as strings: "10" sorts *before* "9"
+  # lexically, which would flip both mismatch messages.
+  def test_major_10_config_on_major_1_mxup_asks_to_update_mxup
+    with_mxup_version('1.0.0') do
+      err = assert_raises(ArgumentError) { config_with("mxup_version: '10.0.0'") }
+      assert_match(/targets the mxup 10\.x config format/, err.message)
+      assert_match(/Update mxup/, err.message,
+                   '10 is newer than 1, so mxup is the thing that is behind')
+      refute_match(/changed the config format/, err.message)
+    end
+  end
+
+  def test_major_10_config_on_major_9_mxup_asks_to_update_mxup
+    with_mxup_version('9.0.0') do
+      err = assert_raises(ArgumentError) { config_with("mxup_version: '10.0.0'") }
+      assert_match(/targets the mxup 10\.x config format/, err.message)
+      assert_match(/Update mxup/, err.message,
+                   'numerically 10 > 9, even though "10" < "9" as strings')
+    end
+  end
+
+  def test_major_9_config_on_major_10_mxup_asks_to_migrate_the_config
+    with_mxup_version('10.0.0') do
+      err = assert_raises(ArgumentError) { config_with("mxup_version: '9.0.0'") }
+      assert_match(/targets the mxup 9\.x config format/,  err.message)
+      assert_match(/mxup 10\.x changed the config format/, err.message)
+      assert_match(/gem install mxup -v '~> 9\.0'/,        err.message)
+    end
+  end
+
+  def test_double_digit_major_matches_itself
+    with_mxup_version('10.2.3') do
+      assert_equal 's', config_with("mxup_version: '10'").session
+      assert_equal 's', config_with("mxup_version: '10.0.0'").session
+    end
+  end
+
+  # '1.10' is major 1 — a multi-digit *minor* must not be read as the major.
+  def test_multi_digit_minor_does_not_shift_the_major
+    with_mxup_version('1.0.0') do
+      assert_equal 's', config_with("mxup_version: '1.10.0'").session
+    end
+  end
+
+  def test_a_minor_bump_never_breaks_a_config
+    with_mxup_version('1.9.0') do
+      assert_equal 's', config_with("mxup_version: '1.0.0'").session,
+                   'only a major bump may reject a config'
+    end
+  end
+
+  def test_version_gate_runs_before_unknown_key_validation
+    with_mxup_version('1.0.0') do
+      err = assert_raises(ArgumentError) do
+        config_with("mxup_version: '2.0.0'", 'a_key_from_the_future: yes')
+      end
+      assert_match(/config format/, err.message,
+                   'a config for another major should say so, not "unknown key"')
+      refute_match(/unknown key/, err.message)
+    end
+  end
+
+  def test_malformed_version_string_is_rejected
+    err = assert_raises(ArgumentError) { config_with("mxup_version: 'not-a-version'") }
+    assert_match(/is not a valid version/, err.message)
+  end
+
+  def test_blank_version_is_rejected
+    err = assert_raises(ArgumentError) { config_with("mxup_version: ''") }
+    assert_match(/must name a major version/, err.message)
+  end
+end
+
+# ---------------------------------------------------------------------------
 # Config — profiles
 # ---------------------------------------------------------------------------
 
@@ -708,8 +876,8 @@ class ConfigProfilesTest < Minitest::Test
     YAML
   end
 
-  def profiled_yaml(profile: nil, extra_profiles: '')
-    make_config(<<~YAML, profile: profile)
+  def profiled_yaml(profiles: nil, extra_profiles: '')
+    make_config(<<~YAML, profiles: profiles)
       session: s
       windows:
         w:
@@ -734,27 +902,27 @@ class ConfigProfilesTest < Minitest::Test
     YAML
   end
 
-  def make_config(yaml, profile: nil)
-    Mxup::Config.new(write_yaml(yaml), profile: profile)
+  def make_config(yaml, profiles: nil)
+    Mxup::Config.new(write_yaml(yaml), profiles: profiles)
   end
 
   def test_no_profiles_section_means_no_profile
     config = make_config(base_yaml)
-    assert_nil           config.profile
+    assert_equal [],     config.profiles
     assert_equal [],     config.profile_names
     assert_equal 'base-cmd',   config.windows.first.command
     assert_equal 'base-foo',   config.windows.first.env['FOO']
   end
 
   def test_passing_profile_without_profiles_block_raises
-    assert_raises(ArgumentError) { make_config(base_yaml, profile: 'local') }
+    assert_raises(ArgumentError) { make_config(base_yaml, profiles: 'local') }
   end
 
   def test_default_profile_is_first_declared
     config = profiled_yaml
-    assert_equal 'local', config.profile
+    assert_equal %w[local],         config.profiles
     assert_equal %w[local staging], config.profile_names
-    assert_equal 'local', config.default_profile
+    assert_equal [],                config.default_profiles
   end
 
   def test_explicit_default_profile_wins_over_first
@@ -764,26 +932,43 @@ class ConfigProfilesTest < Minitest::Test
       windows:
         w: { root: /tmp, command: base }
       profiles:
-        local:  {}
-        staging: {}
+        local:   { windows: { w: {} } }
+        staging: { windows: { w: {} } }
     YAML
-    assert_equal 'staging', config.default_profile
-    assert_equal 'staging', config.profile
+    assert_equal %w[staging], config.default_profiles
+    assert_equal %w[staging], config.profiles
+  end
+
+  def test_default_profile_may_list_several_profiles
+    config = make_config(<<~YAML)
+      session: s
+      default_profile: [api, web]
+      windows:
+        api: { root: /tmp }
+        web: { root: /tmp }
+        db:  { root: /tmp }
+      profiles:
+        api: { windows: { api: {} } }
+        web: { windows: { web: {} } }
+        db:  { windows: { db:  {} } }
+    YAML
+    assert_equal %w[api web], config.profiles
+    assert_equal %w[api web], config.windows.map(&:name)
   end
 
   def test_unknown_profile_raises
-    assert_raises(ArgumentError) { profiled_yaml(profile: 'ghost') }
+    assert_raises(ArgumentError) { profiled_yaml(profiles: 'ghost') }
   end
 
   def test_profile_overrides_env_and_preserves_untouched_keys
-    win = profiled_yaml(profile: 'local').windows.first
+    win = profiled_yaml(profiles: 'local').windows.first
     assert_equal 'local-foo', win.env['FOO'], 'overridden by profile'
     assert_equal 'base-bar',  win.env['BAR'], 'inherited from base'
     assert_equal 'base-cmd',  win.command,    'untouched by profile'
   end
 
   def test_profile_overrides_command_and_adds_env
-    win = profiled_yaml(profile: 'staging').windows.first
+    win = profiled_yaml(profiles: 'staging').windows.first
     assert_equal 'staging-cmd',   win.command
     assert_equal 'base-foo',      win.env['FOO']
     assert_equal 'staging-extra', win.env['EXTRA']
@@ -791,7 +976,7 @@ class ConfigProfilesTest < Minitest::Test
 
   def test_profile_overriding_session_raises
     assert_raises(ArgumentError) do
-      make_config(<<~YAML, profile: 'local')
+      make_config(<<~YAML, profiles: 'local')
         session: s
         windows:
           w: { root: /tmp }
@@ -802,24 +987,263 @@ class ConfigProfilesTest < Minitest::Test
     end
   end
 
-  def test_profile_can_drop_a_base_window_with_null
-    config = make_config(<<~YAML, profile: 'minimal')
+  # --- additive selection ---------------------------------------------------
+
+  def test_base_windows_only_run_when_a_profile_includes_them
+    config = make_config(<<~YAML, profiles: 'minimal')
       session: s
       windows:
         keep: { root: /tmp, command: echo keep }
-        drop: { root: /tmp, command: echo drop }
+        skip: { root: /tmp, command: echo skip }
       profiles:
         minimal:
           windows:
-            drop: ~
+            keep: {}
     YAML
 
     assert_equal %w[keep], config.windows.map(&:name)
-    assert_nil             config.window_by_name('drop')
+    assert_nil             config.window_by_name('skip')
   end
 
-  def test_profile_drop_also_prunes_layout_groups
-    config = make_config(<<~YAML, profile: 'no-frontend')
+  def test_profile_including_no_windows_raises
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: 'empty')
+        session: s
+        windows:
+          w: { root: /tmp }
+        profiles:
+          empty: {}
+      YAML
+    end
+    assert_match(/include no windows/, err.message)
+  end
+
+  def test_selecting_several_profiles_unions_their_windows
+    config = make_config(<<~YAML, profiles: %w[api web])
+      session: s
+      windows:
+        api: { root: /tmp }
+        web: { root: /tmp }
+        db:  { root: /tmp }
+      profiles:
+        api: { windows: { api: {} } }
+        web: { windows: { web: {} } }
+        db:  { windows: { db:  {} } }
+    YAML
+
+    assert_equal %w[api web], config.windows.map(&:name)
+    assert_equal %w[api web], config.profiles
+  end
+
+  def test_comma_separated_selection_is_the_same_as_a_list
+    yaml = <<~YAML
+      session: s
+      windows:
+        api: { root: /tmp }
+        web: { root: /tmp }
+      profiles:
+        api: { windows: { api: {} } }
+        web: { windows: { web: {} } }
+    YAML
+    assert_equal %w[api web], make_config(yaml, profiles: 'api,web').profiles
+    assert_equal %w[api web], make_config(yaml, profiles: ['api', 'web']).profiles
+  end
+
+  def test_selection_keeps_base_window_order_not_selection_order
+    config = make_config(<<~YAML, profiles: %w[web api])
+      session: s
+      windows:
+        api: { root: /tmp }
+        web: { root: /tmp }
+      profiles:
+        api: { windows: { api: {} } }
+        web: { windows: { web: {} } }
+    YAML
+    assert_equal %w[api web], config.windows.map(&:name)
+  end
+
+  def test_duplicate_selection_of_one_profile_collapses
+    config = profiled_yaml(profiles: 'local,local')
+    assert_equal %w[local],   config.profiles
+    assert_equal 'local-foo', config.windows.first.env['FOO']
+  end
+
+  def test_two_profiles_including_the_same_window_is_not_a_collision
+    config = make_config(<<~YAML, profiles: %w[a b])
+      session: s
+      windows:
+        shared: { root: /tmp, command: base }
+      profiles:
+        a: { windows: { shared: {} } }
+        b: { windows: { shared: {} } }
+    YAML
+    assert_equal %w[shared], config.windows.map(&:name)
+    assert_equal 'base',     config.windows.first.command
+  end
+
+  def test_one_profile_overriding_a_shared_window_is_not_a_collision
+    config = make_config(<<~YAML, profiles: %w[plain tuned])
+      session: s
+      windows:
+        shared: { root: /tmp, command: base }
+      profiles:
+        plain: { windows: { shared: {} } }
+        tuned: { windows: { shared: { command: tuned-cmd } } }
+    YAML
+    assert_equal 'tuned-cmd', config.windows.first.command
+  end
+
+  def test_profiles_overriding_different_keys_of_one_window_merge
+    config = make_config(<<~YAML, profiles: %w[a b])
+      session: s
+      windows:
+        w: { root: /tmp, command: base }
+      profiles:
+        a: { windows: { w: { command: from-a } } }
+        b: { windows: { w: { env: { FOO: from-b } } } }
+    YAML
+    assert_equal 'from-a', config.windows.first.command
+    assert_equal 'from-b', config.windows.first.env['FOO']
+  end
+
+  def test_profiles_setting_the_same_key_to_the_same_value_agree
+    config = make_config(<<~YAML, profiles: %w[a b])
+      session: s
+      windows:
+        w: { root: /tmp }
+      profiles:
+        a: { windows: { w: { command: same } } }
+        b: { windows: { w: { command: same } } }
+    YAML
+    assert_equal 'same', config.windows.first.command
+  end
+
+  def test_profiles_may_contribute_different_env_vars_to_one_window
+    config = make_config(<<~YAML, profiles: %w[a b])
+      session: s
+      windows:
+        w: { root: /tmp, env: { BASE: base } }
+      profiles:
+        a: { windows: { w: { env: { FROM_A: 1 } } } }
+        b: { windows: { w: { env: { FROM_B: 2 } } } }
+    YAML
+    env = config.windows.first.env
+    assert_equal 'base', env['BASE']
+    assert_equal 1,      env['FROM_A']
+    assert_equal 2,      env['FROM_B']
+  end
+
+  # --- collisions -----------------------------------------------------------
+
+  def test_conflicting_command_overrides_collide
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: %w[a b])
+        session: s
+        windows:
+          w: { root: /tmp }
+        profiles:
+          a: { windows: { w: { command: cmd-a } } }
+          b: { windows: { w: { command: cmd-b } } }
+      YAML
+    end
+    assert_match(/Profile collision/,     err.message)
+    assert_match(/window 'w' → command/,  err.message)
+    assert_match(/a\s+sets "cmd-a"/,      err.message)
+    assert_match(/b\s+sets "cmd-b"/,      err.message)
+  end
+
+  def test_conflicting_env_var_overrides_collide
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: %w[a b])
+        session: s
+        windows:
+          w: { root: /tmp }
+        profiles:
+          a: { windows: { w: { env: { SHARED: from-a } } } }
+          b: { windows: { w: { env: { SHARED: from-b } } } }
+      YAML
+    end
+    assert_match(/window 'w' → env\.SHARED/, err.message)
+  end
+
+  def test_veto_versus_include_collides
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: %w[with-db no-db])
+        session: s
+        windows:
+          db: { root: /tmp }
+        profiles:
+          with-db: { windows: { db: {} } }
+          no-db:   { windows: { db: ~ } }
+      YAML
+    end
+    assert_match(/window 'db'/,                     err.message)
+    assert_match(/vetoed by no-db, but included by with-db/, err.message)
+  end
+
+  def test_two_profiles_vetoing_the_same_window_is_not_a_collision
+    config = make_config(<<~YAML, profiles: %w[a b])
+      session: s
+      windows:
+        keep: { root: /tmp }
+        db:   { root: /tmp }
+      profiles:
+        a: { windows: { keep: {}, db: ~ } }
+        b: { windows: { db: ~ } }
+    YAML
+    assert_equal %w[keep], config.windows.map(&:name)
+  end
+
+  def test_conflicting_top_level_root_overrides_collide
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: %w[a b])
+        session: s
+        windows:
+          w: { root: /tmp }
+        profiles:
+          a: { root: /tmp/a, windows: { w: {} } }
+          b: { root: /tmp/b, windows: { w: {} } }
+      YAML
+    end
+    assert_match(/top-level 'root'/, err.message)
+  end
+
+  def test_conflicting_live_env_overrides_collide
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: %w[a b])
+        session: s
+        live_env:
+          TOKEN: cat ~/.token
+        windows:
+          w: { root: /tmp, live_env: [TOKEN] }
+        profiles:
+          a: { live_env: { TOKEN: cat ~/.a }, windows: { w: {} } }
+          b: { live_env: { TOKEN: cat ~/.b }, windows: { w: {} } }
+      YAML
+    end
+    assert_match(/live_env 'TOKEN'/, err.message)
+  end
+
+  def test_collision_report_lists_every_conflict_at_once
+    err = assert_raises(ArgumentError) do
+      make_config(<<~YAML, profiles: %w[a b])
+        session: s
+        windows:
+          w: { root: /tmp }
+          x: { root: /tmp }
+        profiles:
+          a: { windows: { w: { command: w-a }, x: { command: x-a } } }
+          b: { windows: { w: { command: w-b }, x: { command: x-b } } }
+      YAML
+    end
+    assert_match(/window 'w' → command/, err.message)
+    assert_match(/window 'x' → command/, err.message)
+  end
+
+  # --- layouts & live_env under selection -----------------------------------
+
+  def test_excluded_windows_are_pruned_from_layout_groups
+    config = make_config(<<~YAML, profiles: 'services')
       session: s
       windows:
         api:      { root: /tmp, command: sleep 1 }
@@ -830,20 +1254,18 @@ class ConfigProfilesTest < Minitest::Test
           services: { panes: [api] }
           frontend: { panes: [web, dev-kit] }
       profiles:
-        no-frontend:
+        services:
           windows:
-            web:     ~
-            dev-kit: ~
+            api: {}
     YAML
 
     assert_equal %w[api],      config.windows.map(&:name)
-    group_names = config.groups_for('full').map(&:name)
-    assert_equal %w[services], group_names,
+    assert_equal %w[services], config.groups_for('full').map(&:name),
                  'empty group should be pruned entirely'
   end
 
-  def test_profile_drop_shrinks_but_keeps_partially_surviving_group
-    config = make_config(<<~YAML, profile: 'slim')
+  def test_partially_included_layout_group_shrinks_but_survives
+    config = make_config(<<~YAML, profiles: 'slim')
       session: s
       windows:
         a: { root: /tmp }
@@ -855,7 +1277,8 @@ class ConfigProfilesTest < Minitest::Test
       profiles:
         slim:
           windows:
-            b: ~
+            a: {}
+            c: {}
     YAML
 
     group = config.groups_for('full').first
@@ -864,7 +1287,7 @@ class ConfigProfilesTest < Minitest::Test
   end
 
   def test_profile_merges_top_level_live_env
-    config = make_config(<<~YAML, profile: 'staging')
+    config = make_config(<<~YAML, profiles: 'staging')
       session: s
       live_env:
         TOKEN: cat ~/.token
@@ -874,10 +1297,11 @@ class ConfigProfilesTest < Minitest::Test
           root: /tmp
           live_env: [TOKEN]
       profiles:
-        local:   {}
         staging:
           live_env:
             TOKEN: cat ~/.staging-token
+          windows:
+            w: {}
     YAML
     assert_equal 'cat ~/.staging-token',
                  config.live_env['TOKEN'],   'profile overrides per key'
@@ -886,7 +1310,7 @@ class ConfigProfilesTest < Minitest::Test
   end
 
   def test_profile_can_replace_window_live_env_list
-    config = make_config(<<~YAML, profile: 'staging')
+    config = make_config(<<~YAML, profiles: 'staging')
       session: s
       live_env:
         A: cat ~/.a
@@ -896,7 +1320,6 @@ class ConfigProfilesTest < Minitest::Test
           root: /tmp
           live_env: [A, B]
       profiles:
-        local:   {}
         staging:
           windows:
             w:
@@ -906,7 +1329,7 @@ class ConfigProfilesTest < Minitest::Test
   end
 
   def test_profile_can_replace_layouts_entirely
-    config = make_config(<<~YAML, profile: 'flat')
+    config = make_config(<<~YAML, profiles: 'flat')
       session: s
       windows:
         a: { root: /tmp }
@@ -919,6 +1342,8 @@ class ConfigProfilesTest < Minitest::Test
           layouts:
             solo:
               one: { panes: [a] }
+          windows:
+            a: {}
     YAML
     assert_equal %w[solo],                config.layout_names
     assert_equal 'solo',                  config.default_layout
@@ -926,7 +1351,7 @@ class ConfigProfilesTest < Minitest::Test
   end
 
   def test_profile_merges_window_named_commands
-    config = make_config(<<~YAML, profile: 'staging')
+    config = make_config(<<~YAML, profiles: 'staging')
       session: s
       windows:
         w:
@@ -935,7 +1360,6 @@ class ConfigProfilesTest < Minitest::Test
             rebuild: ./build
             test: ./test
       profiles:
-        local: {}
         staging:
           windows:
             w:
@@ -945,6 +1369,21 @@ class ConfigProfilesTest < Minitest::Test
     win = config.windows.first
     assert_equal './build --staging', win.commands['rebuild'], 'overridden per key'
     assert_equal './test',            win.commands['test'],    'untouched key inherited'
+  end
+
+  def test_profile_may_declare_a_window_absent_from_the_base_catalog
+    config = make_config(<<~YAML, profiles: 'extra')
+      session: s
+      windows:
+        base: { root: /tmp }
+      profiles:
+        extra:
+          windows:
+            base: {}
+            only-here: { root: /tmp, command: echo hi }
+    YAML
+    assert_equal %w[base only-here], config.windows.map(&:name)
+    assert_equal 'echo hi',          config.window_by_name('only-here').command
   end
 end
 
@@ -2321,41 +2760,65 @@ class RunnerProfileSwitchTest < Minitest::Test
       w:
         root: /tmp
         command: base
+      x:
+        root: /tmp
+        command: base
     profiles:
-      local:   {}
-      staging: {}
+      local:   { windows: { w: {} } }
+      staging: { windows: { w: {} } }
+      extra:   { windows: { x: {} } }
   YAML
 
-  def config_for(profile)
-    Mxup::Config.new(write_yaml(PROFILED_YAML), profile: profile)
+  def config_for(profiles)
+    Mxup::Config.new(write_yaml(PROFILED_YAML), profiles: profiles)
+  end
+
+  def stub_live_profile(stored)
+    stub_tmux(
+      has_session?: true,
+      show_environment: ->(_s, key) { key == 'MXUP_PROFILE' ? stored : nil },
+      list_panes: [], list_windows: [], session_created: Time.now.to_i.to_s
+    )
   end
 
   def test_announces_profile_switch_when_different_profile_is_live
-    stub_tmux(
-      has_session?: true,
-      show_environment: ->(_s, key) { key == 'MXUP_PROFILE' ? 'staging' : nil },
-      list_panes: [], list_windows: [], session_created: Time.now.to_i.to_s
-    )
+    stub_live_profile('staging')
 
     runner = Mxup::Runner.new(config_for('local'), dry_run: true)
     out, = capture_io { runner.up }
 
     assert_includes out,
-                    "[dry-run] Would tear down profile 'staging' before " \
+                    "[dry-run] Would tear down profile(s) 'staging' before " \
                     "bringing up 'local'"
   end
 
   def test_no_switch_message_when_same_profile_is_live
-    stub_tmux(
-      has_session?: true,
-      show_environment: ->(_s, key) { key == 'MXUP_PROFILE' ? 'local' : nil },
-      list_panes: [], list_windows: [], session_created: Time.now.to_i.to_s
-    )
+    stub_live_profile('local')
 
     runner = Mxup::Runner.new(config_for('local'), dry_run: true)
     out, = capture_io { runner.up }
 
     refute_includes out, 'Switching profile'
+  end
+
+  def test_no_switch_when_the_same_set_is_live_in_a_different_order
+    stub_live_profile('extra,local')
+
+    runner = Mxup::Runner.new(config_for(%w[local extra]), dry_run: true)
+    out, = capture_io { runner.up }
+
+    refute_includes out, 'Switching profile'
+  end
+
+  def test_switch_when_the_live_selection_is_a_subset
+    stub_live_profile('local')
+
+    runner = Mxup::Runner.new(config_for(%w[local extra]), dry_run: true)
+    out, = capture_io { runner.up }
+
+    assert_includes out,
+                    "[dry-run] Would tear down profile(s) 'local' before " \
+                    "bringing up 'local,extra'"
   end
 
   def test_no_switch_when_session_not_running
@@ -2449,5 +2912,61 @@ class CLIWindowCommandTest < Minitest::Test
 
   def test_returns_nil_when_command_name_is_empty
     assert_nil spec(['api:'])
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Migrations — config format history (`mxup migrations`)
+# ---------------------------------------------------------------------------
+
+class MigrationsTest < Minitest::Test
+  def render
+    out = StringIO.new
+    Mxup::Migrations.render(out: out)
+    out.string
+  end
+
+  def test_covers_every_major_bump_up_to_the_running_one
+    running = Gem::Version.new(Mxup::VERSION).segments.first
+    assert_equal (1..running).to_a, Mxup::Migrations::ENTRIES.map { |e| e[:to] },
+                 'every major above 0 needs an entry explaining what its format changed'
+  end
+
+  def test_entries_form_an_unbroken_chain
+    Mxup::Migrations::ENTRIES.each do |entry|
+      assert_equal entry[:from] + 1, entry[:to],
+                   "entry #{entry[:from]} -> #{entry[:to]} skips a major"
+    end
+  end
+
+  def test_every_change_explains_before_now_and_the_fix
+    Mxup::Migrations::ENTRIES.flat_map { |e| e[:changes] }.each do |change|
+      %i[title before now fix].each do |key|
+        refute_nil   change[key],          "change is missing #{key}"
+        refute_empty change[key].to_s.strip, "change has a blank #{key}"
+      end
+    end
+  end
+
+  def test_render_describes_each_major_transition_and_its_fixes
+    out = render
+    assert_match(/0\.x -> 1\.x/, out)
+    assert_match(/Profiles select windows additively/, out)
+    assert_match(/Before:/, out)
+    assert_match(/Now:/,    out)
+    assert_match(/Fix:/,    out)
+    assert_match(/mxup #{Regexp.escape(Mxup::VERSION)}/, out)
+  end
+
+  def test_render_wraps_prose_to_a_readable_width
+    render.each_line do |line|
+      assert_operator line.chomp.length, :<=, 88,
+                      "line is too long for a terminal: #{line.inspect}"
+    end
+  end
+
+  def test_cli_renders_migrations_without_needing_a_config
+    out, = capture_io { Mxup::CLI.new.run(['migrations']) }
+    assert_match(/0\.x -> 1\.x/, out)
   end
 end

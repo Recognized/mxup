@@ -7,26 +7,39 @@ require_relative 'env_file'
 module Mxup
   # Parsed mxup YAML config. Pure data; no tmux or filesystem side effects.
   #
-  # Profiles (optional): a config may declare a `profiles:` map where each
-  # entry is a partial override on top of the base `setup`, `windows`, and
-  # `layouts`. A single active profile is resolved at parse time and its
-  # overrides are merged in before the rest of the Config is built — so the
-  # rest of the system (Launcher, Reconciler, StatusView…) never has to know
-  # about profiles.
+  # Profiles (optional): a config may declare a `profiles:` map, and any number
+  # of them may be selected at once. Selection is *additive*: the base
+  # `windows:` block is a catalog, and a window only runs when at least one
+  # selected profile opts in to it. Several profiles opting in to the same
+  # window is fine; two of them overriding the same setting differently is a
+  # collision and aborts with an explanation. The merged result is applied
+  # before the rest of the Config is built — so the rest of the system
+  # (Launcher, Reconciler, StatusView…) never has to know about profiles.
   class Config
-    KNOWN_TOP_LEVEL_KEYS    = %w[session setup root live_env required_env windows layouts profiles default_profile].freeze
+    KNOWN_TOP_LEVEL_KEYS    = %w[mxup_version session setup root live_env required_env windows layouts profiles default_profile].freeze
     KNOWN_WINDOW_KEYS       = %w[root command env wait_for live_env commands].freeze
     KNOWN_LAYOUT_GROUP_KEYS = %w[panes split].freeze
     KNOWN_PROFILE_KEYS      = %w[setup root layouts live_env windows].freeze
 
+    # Profile keys that replace their base value wholesale, so two profiles
+    # declaring them differently cannot be reconciled.
+    PROFILE_SCALAR_KEYS = %w[setup root layouts].freeze
+
+    # Window keys that are themselves maps, compared entry-by-entry so two
+    # profiles can each contribute a different env var to the same window.
+    NESTED_WINDOW_KEYS = %w[env commands].freeze
+
     attr_reader :session, :setup, :root, :windows, :layouts, :layout_names,
-                :profile, :profile_names, :default_profile, :live_env,
+                :profiles, :profile_names, :default_profiles, :live_env,
                 :live_env_dir, :required_env, :env_file_path
 
-    def initialize(path, profile: nil)
+    # `profiles` accepts nil, a single name, or a list; `-p a,b` and
+    # `-p a -p b` both arrive here as the same selection.
+    def initialize(path, profiles: nil)
       raw = YAML.safe_load(File.read(path), permitted_classes: [Symbol])
+      require_mxup_version!(raw)
       validate_keys!(raw, KNOWN_TOP_LEVEL_KEYS, 'top level')
-      resolve_profile!(raw, profile)
+      resolve_profiles!(raw, profiles)
       @session      = raw.fetch('session')
       @setup        = raw['setup']&.strip
       @live_env_dir = config_base_dir(path)
@@ -36,8 +49,15 @@ module Mxup
       load_env_file_into_env!
       @root         = resolve_root(raw['root'], path)
       @windows      = parse_windows(raw.fetch('windows'))
+      validate_windows_present!
       validate_window_live_env!
       @layouts, @layout_names = parse_layouts(raw['layouts'])
+    end
+
+    # The selection as stored in the session's tmux environment (MXUP_PROFILE),
+    # so `status` can display it and `up` can detect a switch.
+    def profiles_label
+      @profiles.join(',')
     end
 
     def default_layout
@@ -78,98 +98,302 @@ module Mxup
 
     private
 
-    # Pick the active profile (if any) and merge its overrides into `raw`.
-    # Sets @profile / @profile_names / @default_profile.
-    def resolve_profile!(raw, requested)
-      profiles = raw['profiles'] || {}
-      @profile_names    = profiles.keys
-      @default_profile  = raw['default_profile'] || @profile_names.first
+    # A config declares the mxup major version it was written for. mxup runs it
+    # only when its own major matches — minor and patch are free on both sides,
+    # because the major is bumped only when the config format breaks. Checked
+    # before any other validation, so a mismatch explains itself instead of
+    # tripping over a key this version doesn't know.
+    def require_mxup_version!(raw)
+      return unless raw.is_a?(Hash)
 
-      if profiles.empty?
-        if requested
-          raise ArgumentError,
-                "--profile '#{requested}' was given, but this config declares no profiles"
+      declared = raw['mxup_version']
+      # No `mxup_version` means the config predates the key, which only existed
+      # from major 1 on — so it is read as the original format, major 0.
+      wanted   = declared.nil? ? 0 : parse_mxup_major(declared)
+      running  = Gem::Version.new(VERSION).segments.first
+      return if wanted == running
+
+      raise ArgumentError, mxup_version_mismatch(wanted, running, declared)
+    end
+
+    def parse_mxup_major(declared)
+      # Guarded explicitly: Gem::Version reads a blank string as 0, which would
+      # quietly pass as "major 0" instead of flagging the empty value.
+      if declared.to_s.strip.empty?
+        raise ArgumentError, "mxup_version must name a major version, e.g. '1'"
+      end
+      unless Gem::Version.correct?(declared.to_s)
+        raise ArgumentError, "mxup_version '#{declared}' is not a valid version"
+      end
+
+      # Only the major is compared, so anything after it is decoration: '2',
+      # '2.0' and '2.7.3' all pin the same format generation.
+      Gem::Version.new(declared.to_s).segments.first
+    end
+
+    def mxup_version_mismatch(wanted, running, declared)
+      subject =
+        if declared.nil?
+          "This config declares no mxup_version, so it is read as the " \
+          "mxup #{wanted}.x config format"
+        else
+          "This config targets the mxup #{wanted}.x config format"
         end
-        @profile = nil
+      header = "#{subject}, but mxup #{VERSION} is running."
+
+      if wanted > running
+        <<~MSG.chomp
+          #{header}
+          Update mxup, then try again:
+            brew upgrade mxup   # if installed via Homebrew
+            gem update mxup     # if installed via RubyGems
+        MSG
+      else
+        <<~MSG.chomp
+          #{header}
+          mxup #{running}.x changed the config format. Run `mxup migrations` to see
+          what changed and how to update this config, then set mxup_version to
+          '#{running}'. To keep the config as-is, install the major it was written for:
+            gem install mxup -v '~> #{wanted}.0'
+        MSG
+      end
+    end
+
+    # Resolve the selected profiles and merge them into `raw`.
+    # Sets @profiles / @profile_names / @default_profiles.
+    def resolve_profiles!(raw, requested)
+      declared          = raw['profiles'] || {}
+      @profile_names    = declared.keys
+      @default_profiles = Array(raw['default_profile']).map(&:to_s)
+      selected          = normalize_profile_selection(requested)
+
+      if declared.empty?
+        unless selected.empty?
+          raise ArgumentError,
+                "--profile '#{selected.join(', ')}' was given, but this config " \
+                'declares no profiles'
+        end
+        @profiles = []
         return
       end
 
-      @profile = requested || @default_profile
-      unless profiles.key?(@profile)
+      @profiles = selected.empty? ? default_profile_selection : selected
+
+      unknown = @profiles - @profile_names
+      unless unknown.empty?
         raise ArgumentError,
-              "Unknown profile '#{@profile}' (available: #{@profile_names.join(', ')})"
+              "Unknown profile(s) #{unknown.map { |n| "'#{n}'" }.join(', ')} " \
+              "(available: #{@profile_names.join(', ')})"
       end
 
-      apply_profile_overrides!(raw, profiles.fetch(@profile))
+      apply_profiles!(raw, @profiles.map do |n|
+        override = declared.fetch(n)
+        [n, override.is_a?(Hash) ? override : {}]
+      end)
     end
 
-    def apply_profile_overrides!(raw, override)
-      return unless override.is_a?(Hash)
+    # Duplicates collapse — naming the same profile twice is not a collision
+    # with itself.
+    def normalize_profile_selection(requested)
+      Array(requested)
+        .flat_map { |p| p.to_s.split(',') }
+        .map(&:strip).reject(&:empty?).uniq
+    end
 
-      validate_keys!(override, KNOWN_PROFILE_KEYS, "profile '#{@profile}'")
+    def default_profile_selection
+      @default_profiles.empty? ? [@profile_names.first] : @default_profiles
+    end
 
-      if override.key?('session')
-        raise ArgumentError,
-              "Profile '#{@profile}' cannot override 'session'; profiles of the " \
-              'same group must share one tmux session name'
+    # Merge every selected profile into `raw`, collecting disagreements as we
+    # go so a config with several conflicts reports all of them at once rather
+    # than one per run.
+    def apply_profiles!(raw, selected)
+      selected.each { |name, override| validate_profile!(name, override) }
+
+      collisions = []
+      claims     = {}
+
+      apply_profile_scalars!(raw, selected, claims, collisions)
+      apply_profile_live_env!(raw, selected, claims, collisions)
+      windows = resolve_profile_windows(raw, selected, claims, collisions)
+
+      raise ArgumentError, collision_report(collisions) if collisions.any?
+
+      raw['windows'] = windows
+      prune_layouts!(raw, windows.keys)
+    end
+
+    def validate_profile!(name, override)
+      validate_keys!(override, KNOWN_PROFILE_KEYS, "profile '#{name}'")
+
+      return unless override.key?('session')
+      raise ArgumentError,
+            "Profile '#{name}' cannot override 'session'; profiles of the " \
+            'same group must share one tmux session name'
+    end
+
+    def apply_profile_scalars!(raw, selected, claims, collisions)
+      PROFILE_SCALAR_KEYS.each do |key|
+        selected.each do |name, override|
+          next unless override.key?(key)
+          claim!(claims, collisions, "top-level '#{key}'", name, override[key])
+          raw[key] = override[key]
+        end
       end
+    end
 
-      raw['setup']   = override['setup']   if override.key?('setup')
-      raw['root']    = override['root']    if override.key?('root')
-      raw['layouts'] = override['layouts'] if override.key?('layouts')
+    # Profile live_env entries override the base per variable, so two profiles
+    # collide only when they declare the *same* variable differently.
+    def apply_profile_live_env!(raw, selected, claims, collisions)
+      merged = (raw['live_env'] || {}).dup
 
-      if override.key?('live_env')
-        base_le = raw['live_env'] || {}
-        prof_le = override['live_env'] || {}
-        raw['live_env'] = base_le.merge(prof_le)
-      end
-
-      removed = []
-      (override['windows'] || {}).each do |wname, woverride|
-        raw['windows'] ||= {}
-        if woverride.nil?
-          # Explicit null ("dev-kit: ~") drops this window for this profile.
-          # `parse_windows` skips absent keys; `prune_layouts!` keeps layouts
-          # from referencing the now-missing name.
-          raw['windows'].delete(wname)
-          removed << wname
-        else
-          base = raw['windows'][wname] || {}
-          raw['windows'][wname] = merge_window(base, woverride)
+      selected.each do |name, override|
+        (override['live_env'] || {}).each do |var, command|
+          claim!(claims, collisions, "live_env '#{var}'", name, command)
+          merged[var] = command
         end
       end
 
-      prune_layouts!(raw, removed) if removed.any?
+      raw['live_env'] = merged unless merged.empty?
     end
 
-    # Strip any removed window names from layout groups so parse_layouts
-    # doesn't raise "window not found". A group whose panes list becomes
-    # empty is dropped from the layout entirely.
-    def prune_layouts!(raw, removed)
+    # Build the effective `windows:` map from the selected profiles. A window
+    # is included when at least one profile lists it with a (possibly empty)
+    # override; mapping it to null ("db: ~") is an explicit veto, which
+    # collides with any profile that includes the same window.
+    def resolve_profile_windows(raw, selected, claims, collisions)
+      catalog  = raw['windows'] || {}
+      vetoes   = {}
+      includes = {}
+
+      selected.each do |name, override|
+        (override['windows'] || {}).each do |wname, woverride|
+          if woverride.nil?
+            (vetoes[wname]   ||= []) << name
+          else
+            (includes[wname] ||= []) << [name, woverride]
+          end
+        end
+      end
+
+      flag_veto_collisions(vetoes, includes, collisions)
+
+      order_included_windows(catalog, includes).each_with_object({}) do |wname, acc|
+        acc[wname] = merge_profile_window(
+          wname, catalog[wname] || {}, includes[wname], claims, collisions
+        )
+      end
+    end
+
+    def flag_veto_collisions(vetoes, includes, collisions)
+      includes.each_key do |wname|
+        vetoed_by = vetoes[wname]
+        next unless vetoed_by
+
+        collisions << {
+          label: "window '#{wname}'",
+          text:  "vetoed by #{vetoed_by.join(', ')}, but included by " \
+                 "#{includes[wname].map(&:first).join(', ')}"
+        }
+      end
+    end
+
+    # Catalog order first, so window and pane ordering stays stable no matter
+    # which profile happened to mention a window first. Windows a profile
+    # declares from scratch follow, in the order they were encountered.
+    def order_included_windows(catalog, includes)
+      catalog.keys.select { |n| includes.key?(n) } + (includes.keys - catalog.keys)
+    end
+
+    # Layer every including profile's override onto the catalog entry. Keys are
+    # claimed one at a time (and `env`/`commands` entry by entry) so profiles
+    # touching different settings of the same window merge cleanly.
+    def merge_profile_window(wname, base, entries, claims, collisions)
+      entries.each_with_object(base.dup) do |(pname, override), merged|
+        override.each do |key, value|
+          if NESTED_WINDOW_KEYS.include?(key) && value.is_a?(Hash)
+            nested = (merged[key] || {}).dup
+            value.each do |nkey, nvalue|
+              claim!(claims, collisions, "window '#{wname}' → #{key}.#{nkey}", pname, nvalue)
+              nested[nkey] = nvalue
+            end
+            merged[key] = nested
+          else
+            claim!(claims, collisions, "window '#{wname}' → #{key}", pname, value)
+            merged[key] = value
+          end
+        end
+      end
+    end
+
+    # Record "profile P set LABEL to VALUE". A later profile setting the same
+    # label to a *different* value is the collision we report; setting it to
+    # the same value silently agrees.
+    def claim!(claims, collisions, label, profile, value)
+      previous = claims[label]
+      if previous && previous.last != value
+        collisions << { label: label, first: previous, second: [profile, value] }
+      end
+      claims[label] = [profile, value]
+    end
+
+    def collision_report(collisions)
+      lines = ["Profile collision: the selected profiles " \
+               "(#{@profiles.join(', ')}) disagree.", '']
+
+      collisions.each do |c|
+        lines.concat(c[:text] ? ["  #{c[:label]}: #{c[:text]}"] : disagreement_lines(c))
+        lines << ''
+      end
+
+      lines << 'Select fewer profiles, or make the conflicting values agree.'
+      lines.join("\n")
+    end
+
+    def disagreement_lines(collision)
+      first, second = collision.values_at(:first, :second)
+      width         = [first.first.length, second.first.length].max
+
+      ["  #{collision[:label]}"] + [first, second].map do |profile, value|
+        "    #{profile.ljust(width)}  sets #{format_collision_value(value)}"
+      end
+    end
+
+    def format_collision_value(value)
+      text = value.inspect
+      text.length > 70 ? "#{text[0, 67]}..." : text
+    end
+
+    # Strip window names that no selected profile included from layout groups
+    # so parse_layouts doesn't raise "window not found". A group whose panes
+    # list becomes empty is dropped from the layout entirely.
+    def prune_layouts!(raw, kept_names)
       return unless raw['layouts'].is_a?(Hash)
-      removed_set = removed.to_set
+      kept = kept_names.to_set
 
       raw['layouts'].each_value do |layout_def|
         next unless layout_def.is_a?(Hash)
         layout_def.reject! do |_group_name, group_def|
           next false unless group_def.is_a?(Hash) && group_def['panes'].is_a?(Array)
-          group_def['panes'] -= removed_set.to_a
+          group_def['panes'].select! { |pn| kept.include?(pn) }
           group_def['panes'].empty?
         end
       end
     end
 
-    # Shallow merge with a special case: `env` and `commands` are themselves
-    # hashes that should be merged (so a profile can tweak one key without
-    # redeclaring the rest).
-    def merge_window(base, override)
-      base.merge(override) do |key, base_val, prof_val|
-        if %w[env commands].include?(key) && base_val.is_a?(Hash) && prof_val.is_a?(Hash)
-          base_val.merge(prof_val)
-        else
-          prof_val
-        end
+    # Under additive profiles an empty selection is a realistic mistake (a
+    # profile that declares no `windows:` runs nothing), so say so plainly
+    # instead of letting the reconciler fail on a session with zero windows.
+    def validate_windows_present!
+      return unless @windows.empty?
+
+      if @profiles.any?
+        raise ArgumentError,
+              "Profile(s) #{@profiles.join(', ')} include no windows — nothing " \
+              'would run. Each profile lists the windows it runs under `windows:`.'
       end
+
+      raise ArgumentError, 'Config declares no windows'
     end
 
     def parse_windows(hash)

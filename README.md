@@ -129,6 +129,7 @@ windows:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `session` | yes | tmux session name |
+| `mxup_version` | no | mxup major version this config is written for; must match the running major (see [Pinning a config-format version](#pinning-a-config-format-version)) |
 | `setup` | no | Shell snippet prepended to every window's command |
 | `root` | no | Base directory for relative window `root` values. Relative paths resolve against the config file's directory — or, if the config lives in a project-local `.mxup/` directory, against `.mxup/`'s parent (the project root). `~` and absolute paths are kept as-is. Supports `$VAR` / `${VAR}` env-var expansion (an unset variable is an error). |
 | `required_env` | no | Env vars that must be filled in before `mxup up` will start (see [Required env vars](#required-env-vars)) |
@@ -143,6 +144,83 @@ Per window:
 | `env` | no | Map of environment variables to export |
 | `wait_for` | no | Readiness check to pass before running command (see below) |
 | `commands` | no | Map of named one-off commands runnable via `mxup <config> <window>:<name>` (see [Named commands](#named-commands-mxup-configwindowname)) |
+
+### Pinning a config-format version
+
+Every config declares the mxup **major** version it was written for. mxup
+runs it only when its own major matches; minor and patch are free on both
+sides.
+
+```yaml
+mxup_version: '1'
+session: my-project
+```
+
+That works with mxup `1.0.0`, `1.2.5` and `1.30.0` alike, and is refused by
+`0.x` and `2.x`. Only the major is read, so `'1'`, `'1.0'` and `'1.4.2'` all
+pin the same thing — write whichever reads best. Majors compare
+numerically, so `10.x` is newer than `9.x`.
+
+This is backed by a versioning promise: **mxup bumps its major version only
+when the config format changes in a breaking way.** A minor or patch
+release can therefore never reject a config that a previous release
+accepted.
+
+**The key is effectively required from 1.0 on.** A config that omits it is
+read as the pre-1.0 format — major 0 — and refused by `1.x`, because the
+0.x → 1.x profile change would otherwise alter what your session runs
+without saying so:
+
+```
+$ mxup up my-project
+This config declares no mxup_version, so it is read as the mxup 0.x config format, but mxup 1.0.0 is running.
+mxup 1.x changed the config format. Run `mxup migrations` to see
+what changed and how to update this config, then set mxup_version to
+'1'. To keep the config as-is, install the major it was written for:
+  gem install mxup -v '~> 0.0'
+```
+
+Every command checks this before anything else, so a mismatch explains
+itself instead of failing on a key it doesn't recognise. Running an mxup
+that's *behind* the config points at mxup instead:
+
+```
+$ mxup up my-project
+This config targets the mxup 2.x config format, but mxup 1.4.2 is running.
+Update mxup, then try again:
+  brew upgrade mxup   # if installed via Homebrew
+  gem update mxup     # if installed via RubyGems
+```
+
+### What each major changed (`mxup migrations`)
+
+`mxup migrations` prints the config format's history — for every major, what
+changed and how to update a config written for the previous one. It needs no
+config file, which is the point: it's what you run when your config won't
+load.
+
+```
+$ mxup migrations
+mxup 1.0.0 — config format changes by major version.
+
+0.x -> 1.x
+
+  1. Profiles select windows additively instead of subtracting them
+     Before: Every window in `windows:` ran. A profile overrode some of them
+             and dropped others with `~`, so `staging: {}` meant "run
+             everything, unchanged".
+     Now:    `windows:` is a catalog and nothing in it runs on its own. Each
+             profile lists the windows it runs, and several profiles can be
+             selected at once (`-p a,b`) — the live set is their union. A
+             window no selected profile lists stays down.
+     Fix:    In every profile, list the windows it should run: `name: {}` to
+             include one as declared in the catalog, or a non-empty block to
+             include it with overrides. …
+```
+
+One caveat this can't solve retroactively: mxup versions released before
+`mxup_version` existed (0.3.1 and earlier) don't know the key, so they
+report it as an unknown top-level key instead of printing the hint above.
 
 ### Wait-for checks
 
@@ -353,19 +431,18 @@ mxup layout my-project compact
 
 ### Profiles
 
-A single project often needs to run under different stacks — "local
-everything", "staging backend with local frontend", etc. Profiles express
-those variants as a set of overrides on top of a shared base. Only one
-profile of a given config may be live at a time; `mxup up` of a different
-profile automatically tears the current one down first.
+A single project often needs to run under different stacks — "just the
+backend", "frontend against staging", "everything plus a scratch shell".
+Profiles are **additive slices** of the `windows:` block: each profile
+lists the windows it runs, and you can select as many as you like at
+once. The live selection is the union of what those profiles include.
 
 ```yaml
 session: my-project
 
-windows:
+windows:                         # a catalog; nothing here runs on its own
   backend:
     root: ~/projects/my-app/backend
-    command: ./start-server.sh
     env:
       DATABASE_URL: postgres://localhost/myapp_dev
 
@@ -373,56 +450,117 @@ windows:
     root: ~/projects/my-app/frontend
     command: npm run dev
 
-profiles:
-  local: {}                      # uses the base as-is
+  scratch:
+    root: ~/projects/my-app
 
-  staging:
+profiles:
+  backend:                       # backend, served locally
+    windows:
+      backend:
+        command: ./start-server.sh
+
+  staging-backend:               # same window, pointed at staging
     windows:
       backend:
         command: ./connect-staging.sh
         env:
           DATABASE_URL: postgres://staging-db/myapp
+
+  frontend:
+    windows:
+      frontend: {}               # include as declared in the catalog
+
+  scratch:
+    windows:
+      scratch: {}
 ```
 
-Pick a profile with `--profile` (short: `-p`):
+Settings shared by every variant of a window live in the catalog; the bits
+that differ live in the profiles that select it.
+
+Select profiles with `--profile` (short: `-p`), which is repeatable and
+accepts a comma-separated list:
 
 ```bash
-mxup up my-project --profile=local
-mxup up my-project -p staging     # tears down 'local' first
-mxup status my-project            # shows "profile: staging" in the header
+mxup up my-project -p backend,frontend        # both slices
+mxup up my-project -p backend -p frontend     # same thing
+mxup up my-project -p staging-backend -p frontend
+mxup status my-project                        # shows the live selection
 ```
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `profiles` | no | Map of profile name → override block |
-| `default_profile` | no | Profile to use when `--profile` is omitted (defaults to the first declared) |
+| `profiles` | no | Map of profile name → the windows it runs (plus optional overrides) |
+| `default_profile` | no | Profile name, or list of names, selected when `--profile` is omitted (defaults to the first declared) |
 
-**Override semantics**: the active profile's `setup`, `windows`, and
-`layouts` override the base. Window overrides are merged per-key (so you
-can tweak just `command` or `env` without redeclaring `root`). `env` maps
-are themselves merged — keys not in the profile are inherited from the
-base. A profile may not override `session`; profiles of the same group
-must share one tmux session.
+**Inclusion**: a window runs when at least one selected profile lists it.
+A window no selected profile lists stays down — including when it is
+declared in the base `windows:` block. A profile that lists no windows at
+all is an error, since it would bring up an empty session.
 
-**Dropping windows**: to exclude a base window from a profile, map it to
-`~` (YAML null):
+Layout groups are pruned to the windows that actually run: names are
+stripped from `panes:` lists, and a group that ends up empty is removed
+from its layout.
+
+**Overrides**: `{}` includes a window as declared in the catalog. A
+non-empty block overrides it per key, so you can tweak just `command` or
+`env` without redeclaring `root`; `env` and `commands` maps are merged
+entry by entry. A profile may also declare a window that isn't in the base
+catalog at all. `setup`, `root` and `layouts` replace their base value; a
+profile may not override `session`, since all profiles of a config share
+one tmux session.
+
+**Vetoing**: mapping a window to `~` (YAML null) is an explicit "this must
+not run". On its own it changes nothing — an unlisted window is already
+down — but it collides loudly if another selected profile includes the
+same window:
 
 ```yaml
 profiles:
-  minimal:
+  no-db:
     windows:
-      dev-kit: ~         # don't start dev-kit under the `minimal` profile
-      scratch: ~
+      backend: {}
+      db: ~              # refuse to run alongside anything that starts db
 ```
 
-Any layout groups that reference a dropped window are automatically
-pruned — entries are stripped from `panes:` lists, and a group that ends
-up empty is removed from its layout.
+#### Collisions
+
+Overlap between selected profiles is fine as long as they agree. Two
+profiles including the same window, or setting the same key to the same
+value, merge silently. A genuine disagreement aborts before anything
+starts, naming the setting and both profiles:
+
+```
+$ mxup up my-project -p backend,staging-backend
+Profile collision: the selected profiles (backend, staging-backend) disagree.
+
+  window 'backend' → command
+    backend          sets "./start-server.sh"
+    staging-backend  sets "./connect-staging.sh"
+
+Select fewer profiles, or make the conflicting values agree.
+```
+
+| Situation | Result |
+|-----------|--------|
+| Several profiles include the same window | fine — included once |
+| One includes a window, another includes it with overrides | fine |
+| Two profiles set different keys of one window | fine — merged |
+| Two profiles set the same key to the same value | fine |
+| Two profiles set the same key to different values | **collision** |
+| One profile vetoes a window another includes | **collision** |
+| Several profiles veto the same window | fine — it stays down |
+
+The same rule covers `setup`, `root` and `layouts` (compared whole) and
+`live_env` (compared per variable). Every conflict in a selection is
+reported at once, not one per run.
 
 **Switching**: if the tmux session is already running under a different
-profile, `mxup up` for a new profile runs `down` first (including the
-graceful-stop dance), then brings the new profile up from a clean slate.
-`mxup status` always shows the currently live profile in its header.
+selection, `mxup up` runs `down` first (including the graceful-stop
+dance), then brings the new selection up from a clean slate. Order doesn't
+matter — `-p a,b` and `-p b,a` are the same live stack, so re-running
+either leaves the panes alone. `mxup status` always shows the currently
+live selection in its header.
 
 ## Commands
 
@@ -439,6 +577,7 @@ graceful-stop dance), then brings the new profile up from a clean slate.
 | `mxup target [name]` | Print targets for every declared window (tab-separated) |
 | `mxup exec -t [name:]<window> "<cmd>"` | Run `<cmd>` in a pane, wait for completion, print output, exit with its status |
 | `mxup [name] <window>:<command>` | Run a window's named `command` in a copy of its environment, streaming output to your shell |
+| `mxup migrations` | Print what each major version changed in the config format, and how to update a config (needs no config file) |
 
 ### Flags
 
@@ -448,7 +587,7 @@ graceful-stop dance), then brings the new profile up from a clean slate.
 | `--dry-run` | Preview changes without applying (for `up`, `restart`, `exec`) |
 | `--lines N` | Output lines to show (for `status` default 15, for `exec` default 50) |
 | `--layout NAME` | Layout to use (for `up`) |
-| `-p`, `--profile NAME` | Profile to use; auto-teardowns a live session running under a different profile (for `up`, `status`, `restart`) |
+| `-p`, `--profile NAME` | Profile(s) to select; repeatable and comma-separated. Auto-teardowns a live session running under a different selection (for `up`, `status`, `restart`) |
 | `-t TARGET` | Pane target (for `exec`); accepts `name:window`, `window`, or `window.pane` |
 | `--timeout N` | Max seconds to wait for the command (for `exec`; exit 124 on timeout) |
 | `--force` | Send the command even if the pane is busy with another process (for `exec`) |
@@ -535,6 +674,12 @@ session is up, and won't disturb the long-running process. (The window's
 - **Layout changed** → panes rearranged without killing processes
 
 ## Releasing
+
+**Versioning promise.** The major version is bumped **only** when the config
+format changes in a breaking way — a config that a release accepts is
+accepted by every later release sharing its major. This is what makes
+[`mxup_version`](#pinning-a-config-format-version) a major-only check.
+Additive config features (new optional keys) go in a minor release.
 
 Releases are automated by `.github/workflows/release.yml`. To cut a new version:
 

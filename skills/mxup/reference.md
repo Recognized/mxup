@@ -9,6 +9,7 @@ In order: `-f <path>` → `./.mxup/<name>.yml` → `~/.config/mxup/<name>.yml` �
 ## Example
 
 ```yaml
+mxup_version: '1'                   # required; mxup major this config targets (omitting it means 0)
 session: my-proj
 root: ~/app                         # optional; relative is resolved against the config file's dir
 setup: |                            # optional; runs in every window before its command
@@ -36,14 +37,24 @@ layouts:                            # optional; first is default, override with 
     services: { panes: [db, backend], split: even-horizontal }
   flat: {}                          # empty → all windows standalone
 
-profiles:                           # optional; mutually-exclusive variants of the same session
-  local: {}
-  staging:                          # per-key overrides on the base windows/setup/layouts
+default_profile: [db, backend]      # optional; selection used when -p is omitted
+
+profiles:                           # optional; additive slices, several selectable at once
+  db:
+    windows:
+      db: {}                        # include as declared above
+  backend:
+    windows:
+      backend: {}
+  staging-backend:                  # include with per-key overrides
     windows:
       backend:
         command: ./connect-staging.sh
         env: { DATABASE_URL: postgres://staging-db/myapp }   # merges into base env
-      dev-kit: ~                    # null drops the window from this profile
+  no-db:
+    windows:
+      backend: {}
+      db: ~                         # null vetoes: collides with any profile including db
 ```
 
 ## Top-level fields
@@ -51,11 +62,13 @@ profiles:                           # optional; mutually-exclusive variants of t
 | Field      | Required | Notes                                                            |
 |------------|----------|------------------------------------------------------------------|
 | `session`  | yes      | tmux session name. Profiles must not override this.              |
+| `mxup_version` | effectively yes | mxup **major** version this config is written for (`'1'`). Runs only if the running major matches; minor and patch are free on both sides, because mxup bumps its major only when the config format breaks. **Omitting it means major 0** (the pre-1.0 format), so 1.x refuses a config without it. Only the major is read, so `'1'`, `'1.0'` and `'1.4.2'` are equivalent; majors compare numerically (`10.x` > `9.x`). Checked before any other validation, so a mismatch aborts with a hint pointing at `mxup migrations` instead of tripping over unknown keys. |
 | `setup`    | no       | Shell snippet run in every window before its `command`.          |
 | `root`     | no       | Base for relative window roots. Relative values are resolved against the config file's directory — except when the config sits inside a project-local `.mxup/` directory, where they're resolved against `.mxup/`'s parent (the project root). Supports `$VAR` / `${VAR}` env-var expansion (an unset variable is an error). |
-| `windows`  | yes      | Map of logical window name → window spec. Order matters.         |
+| `windows`  | yes      | Map of logical window name → window spec. Order matters. When profiles are declared this is a catalog: a window only runs if a selected profile includes it. |
 | `layouts`  | no       | Named layouts. The first defined layout is the default.          |
-| `profiles` | no       | Named overrides on top of the base config.                       |
+| `profiles` | no       | Named additive slices of `windows`; several can be selected at once. |
+| `default_profile` | no | Profile name, or list of names, selected when `--profile` is omitted. Defaults to the first declared profile. |
 | `live_env` | no       | Map of env var name → shell command (run in the config's base dir). Window listing one of these names in its own `live_env:` re-exports the command's stdout on each (re)start. A background watcher (spawned by `mxup up`, killed by `mxup down`) restarts dependent windows when a command's output changes. |
 | `required_env` | no   | Vars that must hold a value before `mxup up` starts anything. List form (`[A, B]`) or map form (`{ A: "description" }`). On `up`, mxup reads `<config-name>.env` (next to the config file); if any required var is unset/blank it scaffolds a template there — descriptions become comments — and aborts until the user fills it in. The launcher sources that file, so every window inherits the values. See [Required env vars](#required-env-vars). |
 
@@ -93,8 +106,32 @@ Common `split` values: `even-horizontal`, `even-vertical`, `main-horizontal`, `m
 
 ## Profile semantics
 
-- Only one profile in a group may be live; `mxup up -p X` while `Y` is running triggers `down Y` first.
-- Per-key overrides merge onto base windows/setup/root/layouts.
-- `env` is merged (not replaced) on a per-window basis.
-- Setting a window to `~` (null) drops it from that profile.
+Selection is **additive**. `-p` is repeatable and comma-separated (`-p a,b` == `-p a -p b`), and the live window set is the union of what the selected profiles include.
+
+- A window runs only if at least one selected profile lists it under `windows:`. Base windows nobody lists stay down.
+- `name: {}` includes a window as declared; a non-empty block includes it with per-key overrides; `name: ~` is an explicit **veto**.
+- Per-key overrides merge onto the catalog entry. `env` and `commands` are merged entry-by-entry, not replaced. A profile may also declare a window absent from the catalog.
+- `setup` / `root` / `layouts` replace their base value wholesale.
+- Layout groups are pruned to the windows that run; names vanish from `panes:` and an emptied group is dropped from its layout.
+- A profile including no windows is an error — it would bring up an empty session.
 - Overriding the top-level `session` from a profile is an error.
+
+### Collisions
+
+Overlap is fine when the selected profiles agree; a disagreement aborts before anything starts, naming the setting and both profiles. Every conflict is reported at once.
+
+| Situation | Result |
+|-----------|--------|
+| Several profiles include the same window | fine — included once |
+| One includes plainly, another with overrides | fine |
+| Two profiles override different keys of one window | fine — merged |
+| Two profiles set the same key to the same value | fine |
+| Two profiles set the same key to different values | **collision** |
+| One profile vetoes (`~`) a window another includes | **collision** |
+| Several profiles veto the same window | fine — it stays down |
+
+The same rule applies to `setup` / `root` / `layouts` (compared whole) and `live_env` (compared per variable).
+
+### Switching
+
+One selection may be live at a time. `mxup up` under a different selection runs `down` first, then rebuilds from a clean slate. Order is irrelevant — `-p a,b` and `-p b,a` are the same live stack, so re-running either leaves the panes alone. The selection is stored in the session's `MXUP_PROFILE` tmux environment variable (comma-joined) and shown in the `mxup status` header.

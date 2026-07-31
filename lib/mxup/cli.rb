@@ -6,7 +6,7 @@ module Mxup
   # Argv parser + dispatch. Keeps parsing rules in one place; the actual
   # behaviour lives in Runner and the focused modules it drives.
   class CLI
-    COMMANDS = %w[up status down restart layout target exec watch].freeze
+    COMMANDS = %w[up status down restart layout target exec watch migrations].freeze
 
     def run(argv)
       args, options = parse(argv.dup)
@@ -28,7 +28,7 @@ module Mxup
       options = {
         dry_run: false, config: nil, lines: nil, layout: nil,
         target: nil,    timeout: nil, force: false, quiet: false,
-        profile: nil
+        profiles: []
       }
 
       parser = OptionParser.new do |opts|
@@ -38,7 +38,8 @@ module Mxup
         opts.on('--lines N', Integer, 'Output lines (status/exec)')   { |n| options[:lines]   = n }
         opts.on('--layout NAME', 'Layout to use (for up/layout)')     { |l| options[:layout]  = l }
         opts.on('-p', '--profile NAME',
-                'Profile to use (for up/status/restart/layout)')      { |p| options[:profile] = p }
+                'Profile(s) to use; repeatable or comma-separated ' \
+                '(for up/status/restart/layout)')                     { |p| options[:profiles] << p }
         opts.on('-t', '--target TARGET',
                 'Target window/pane for exec (e.g. name:window)')     { |t| options[:target]  = t }
         opts.on('--timeout N', Integer, 'Timeout in seconds (exec)')  { |n| options[:timeout] = n }
@@ -69,6 +70,8 @@ module Mxup
       when 'layout'                     then run_layout(args, options)
       when 'exec'                       then run_exec(args, options)
       when 'watch'                      then run_watch(args, options)
+      # Needs no config — it's what you run when your config won't load.
+      when 'migrations'                 then Migrations.render
       else
         abort "Unknown command: #{command}. Use: #{COMMANDS.join(', ')}"
       end
@@ -126,7 +129,7 @@ module Mxup
     # declares any `live_env`. Useful in the foreground for debugging.
     def run_watch(args, options)
       name   = args.shift
-      config = load_config(options[:config], name, options[:profile])
+      config = load_config(options[:config], name, options[:profiles])
       if config.live_env.empty?
         abort "Config has no live_env declared; nothing to watch."
       end
@@ -176,17 +179,17 @@ module Mxup
     end
 
     def build_runner(options, name)
-      config = load_config(options[:config], name, options[:profile])
+      config = load_config(options[:config], name, options[:profiles])
       Runner.new(config, dry_run: options[:dry_run], layout: options[:layout])
     end
 
-    def load_config(explicit_path, name, profile = nil)
+    def load_config(explicit_path, name, profiles = [])
       path = resolve_config(explicit_path, name)
       unless path
         abort "Config not found. Provide -f path, place config in #{CONFIG_DIR}/, " \
               "or in a local ./#{LOCAL_CONFIG_DIR}/ directory."
       end
-      Config.new(path, profile: profile)
+      Config.new(path, profiles: profiles)
     rescue ArgumentError => e
       abort e.message
     end

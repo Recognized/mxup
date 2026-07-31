@@ -33,7 +33,7 @@ module Mxup
       created_at   = Time.at(created.to_i).strftime('%Y-%m-%d %H:%M:%S')
       stored_prof  = Tmux.show_environment(@session, 'MXUP_PROFILE')
       bits         = []
-      bits << "profile: #{stored_prof}"       if stored_prof
+      bits << "#{stored_prof.include?(',') ? 'profiles' : 'profile'}: #{stored_prof}" if stored_prof
       bits << "layout: #{active}"             if active
       suffix       = bits.empty? ? '' : " (#{bits.join(', ')})"
       out.puts "SESSION: #{@session} — up since #{created_at}#{suffix}"

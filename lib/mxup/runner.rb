@@ -174,23 +174,24 @@ module Mxup
     # --- profile switching -------------------------------------------------
 
     # Before `up` runs, make sure we aren't stepping on a different profile
-    # of the same group. If the live session was brought up under a different
-    # profile, tear it down first so the new profile starts from a clean
-    # slate. Running profiles are expected to be mutually exclusive.
+    # selection of the same group. If the live session was brought up under a
+    # different set of profiles, tear it down first so the new selection starts
+    # from a clean slate. Selection order doesn't matter — `-p a,b` and
+    # `-p b,a` are the same live stack.
     def handle_profile_switch
-      return unless @config.profile
+      return if @config.profiles.empty?
       return unless Tmux.has_session?(@session)
 
       stored = Tmux.show_environment(@session, 'MXUP_PROFILE')
-      return if stored.nil? || stored == @config.profile
+      return if stored.nil? || stored.split(',').to_set == @config.profiles.to_set
 
       if @dry_run
-        $stdout.puts "[dry-run] Would tear down profile '#{stored}' before " \
-                     "bringing up '#{@config.profile}'"
+        $stdout.puts "[dry-run] Would tear down profile(s) '#{stored}' before " \
+                     "bringing up '#{@config.profiles_label}'"
         return
       end
 
-      $stdout.puts "Switching profile: '#{stored}' -> '#{@config.profile}' " \
+      $stdout.puts "Switching profile: '#{stored}' -> '#{@config.profiles_label}' " \
                    '(tearing down current profile first)...'
       down
     end
@@ -301,7 +302,7 @@ module Mxup
 
     def watcher_command
       cmd = mxup_executable + ['watch', @session]
-      cmd.concat(['-p', @config.profile]) if @config.profile
+      cmd.concat(['-p', @config.profiles_label]) if @config.profiles.any?
       cmd
     end
 

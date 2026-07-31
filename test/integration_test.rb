@@ -127,9 +127,9 @@ module IntegrationHelpers
   # Write a YAML config that always uses the per-test session name and
   # return a ready-to-use [config, runner] pair. The YAML should omit the
   # top-level `session:` line; we prepend it automatically.
-  def make_runner(yaml, dry_run: false, layout: nil, profile: nil)
+  def make_runner(yaml, dry_run: false, layout: nil, profiles: nil)
     body = "session: #{@session}\n#{yaml}"
-    config = Mxup::Config.new(write_yaml(body), profile: profile)
+    config = Mxup::Config.new(write_yaml(body), profiles: profiles)
     [config, Mxup::Runner.new(config, dry_run: dry_run, layout: layout)]
   end
 
@@ -824,7 +824,7 @@ class ExecTest < Minitest::Test
 end
 
 # ===========================================================================
-# Profiles — mutually exclusive stack configs under one session name
+# Profiles — additively selected stack slices under one session name
 # ===========================================================================
 
 class ProfilesTest < Minitest::Test
@@ -844,15 +844,35 @@ class ProfilesTest < Minitest::Test
           w: { env: { MODE: staging } }
   YAML
 
+  # Three independent slices of one stack, the case multi-select exists for.
+  SLICED_YAML = <<~YAML.freeze
+    windows:
+      api:    { root: /tmp, command: sleep 600 }
+      web:    { root: /tmp, command: sleep 600 }
+      db:     { root: /tmp, command: sleep 600 }
+    profiles:
+      backend:  { windows: { api: {} } }
+      frontend: { windows: { web: {} } }
+      data:     { windows: { db:  {} } }
+  YAML
+
   def test_active_profile_is_stored_in_tmux_environment
-    _, runner = make_runner(PROFILED_YAML, profile: 'local')
+    _, runner = make_runner(PROFILED_YAML, profiles: 'local')
     up!(runner)
 
     assert_equal 'local', Mxup::Tmux.show_environment(session, 'MXUP_PROFILE')
   end
 
+  def test_selection_of_several_profiles_is_stored_in_tmux_environment
+    _, runner = make_runner(SLICED_YAML, profiles: %w[backend frontend])
+    up!(runner)
+
+    assert_equal 'backend,frontend',
+                 Mxup::Tmux.show_environment(session, 'MXUP_PROFILE')
+  end
+
   def test_status_header_surfaces_the_active_profile
-    _, runner = make_runner(PROFILED_YAML, profile: 'staging')
+    _, runner = make_runner(PROFILED_YAML, profiles: 'staging')
     up!(runner)
     wait_for_fg('w', 'sleep')
 
@@ -860,13 +880,33 @@ class ProfilesTest < Minitest::Test
     assert_includes out, 'profile: staging'
   end
 
+  def test_status_header_pluralises_a_multi_profile_selection
+    _, runner = make_runner(SLICED_YAML, profiles: %w[backend data])
+    up!(runner)
+    wait_for_fg('api', 'sleep')
+    wait_for_fg('db',  'sleep')
+
+    out, = status!(runner)
+    assert_includes out, 'profiles: backend,data'
+  end
+
+  def test_selecting_several_profiles_starts_the_union_of_their_windows
+    _, runner = make_runner(SLICED_YAML, profiles: %w[backend frontend])
+    up!(runner)
+    wait_for_fg('api', 'sleep')
+    wait_for_fg('web', 'sleep')
+
+    assert_equal %w[api web].sort, window_names.sort,
+                 "'db' belongs to no selected profile and must not start"
+  end
+
   def test_switching_profile_tears_down_previous_and_brings_up_new
-    _, local = make_runner(PROFILED_YAML, profile: 'local')
+    _, local = make_runner(PROFILED_YAML, profiles: 'local')
     up!(local)
     wait_for_fg('w', 'sleep')
     pid_local = Mxup::Tmux.list_panes(session).first[:pid]
 
-    _, staging = make_runner(PROFILED_YAML, profile: 'staging')
+    _, staging = make_runner(PROFILED_YAML, profiles: 'staging')
     out, = up!(staging)
 
     assert_includes out, "Switching profile: 'local' -> 'staging'"
@@ -878,6 +918,34 @@ class ProfilesTest < Minitest::Test
                  'profile switch should have created a new pane process'
   end
 
+  def test_adding_a_profile_to_the_live_selection_tears_down_and_rebuilds
+    _, backend = make_runner(SLICED_YAML, profiles: 'backend')
+    up!(backend)
+    wait_for_fg('api', 'sleep')
+
+    _, both = make_runner(SLICED_YAML, profiles: %w[backend frontend])
+    out, = up!(both)
+
+    assert_includes out, "Switching profile: 'backend' -> 'backend,frontend'"
+    wait_for_fg('api', 'sleep')
+    wait_for_fg('web', 'sleep')
+    assert_equal %w[api web].sort, window_names.sort
+  end
+
+  def test_re_upping_the_same_selection_in_a_different_order_does_not_tear_down
+    _, first = make_runner(SLICED_YAML, profiles: %w[backend frontend])
+    up!(first)
+    wait_for_fg('api', 'sleep')
+    pid_before = Mxup::Tmux.list_panes(session).first[:pid]
+
+    _, reordered = make_runner(SLICED_YAML, profiles: %w[frontend backend])
+    out, = up!(reordered)
+
+    refute_includes out, 'Switching profile'
+    assert_equal pid_before, Mxup::Tmux.list_panes(session).first[:pid],
+                 'the same set of profiles is the same live stack'
+  end
+
   def test_switching_profile_drops_windows_that_are_not_in_new_profile
     yaml = <<~YAML
       windows:
@@ -887,13 +955,15 @@ class ProfilesTest < Minitest::Test
       profiles:
         local:
           windows:
-            only-staging: ~
+            shared:     {}
+            only-local: {}
         staging:
           windows:
-            only-local: ~
+            shared:       {}
+            only-staging: {}
     YAML
 
-    _, local = make_runner(yaml, profile: 'local')
+    _, local = make_runner(yaml, profiles: 'local')
     up!(local)
     wait_for_fg('shared',      'sleep')
     wait_for_fg('only-local',  'sleep')
@@ -901,7 +971,7 @@ class ProfilesTest < Minitest::Test
     assert_equal %w[shared only-local].sort, window_names.sort,
                  'local profile should not have started only-staging'
 
-    _, staging = make_runner(yaml, profile: 'staging')
+    _, staging = make_runner(yaml, profiles: 'staging')
     up!(staging)
     wait_for_fg('shared',        'sleep')
     wait_for_fg('only-staging',  'sleep')
@@ -921,14 +991,17 @@ class ProfilesTest < Minitest::Test
           services: { panes: [back-a, back-b], split: even-horizontal }
           misc:     { panes: [shared] }
       profiles:
-        full:   {}
+        full:
+          windows:
+            shared: {}
+            back-a: {}
+            back-b: {}
         no-backend:
           windows:
-            back-a: ~
-            back-b: ~
+            shared: {}
     YAML
 
-    _, full = make_runner(yaml, profile: 'full')
+    _, full = make_runner(yaml, profiles: 'full')
     up!(full)
     wait_for_fg('services', 'sleep', pane_index: 0)
     wait_for_fg('services', 'sleep', pane_index: 1)
@@ -936,7 +1009,7 @@ class ProfilesTest < Minitest::Test
 
     assert_equal %w[misc services].sort, window_names.sort
 
-    _, no_backend = make_runner(yaml, profile: 'no-backend')
+    _, no_backend = make_runner(yaml, profiles: 'no-backend')
     up!(no_backend)
     wait_for_fg('misc', 'sleep')
 
@@ -954,20 +1027,23 @@ class ProfilesTest < Minitest::Test
         full:
           services: { panes: [api, worker, admin], split: tiled }
       profiles:
-        full:   {}
+        full:
+          windows:
+            api:    {}
+            worker: {}
+            admin:  {}
         api-only:
           windows:
-            worker: ~
-            admin:  ~
+            api: {}
     YAML
 
-    _, full = make_runner(yaml, profile: 'full')
+    _, full = make_runner(yaml, profiles: 'full')
     up!(full)
     3.times { |i| wait_for_fg('services', 'sleep', pane_index: i) }
 
     assert_equal 3, Mxup::Tmux.pane_count(session, 'services')
 
-    _, slim = make_runner(yaml, profile: 'api-only')
+    _, slim = make_runner(yaml, profiles: 'api-only')
     up!(slim)
     wait_for_fg('services', 'sleep', pane_index: 0)
 
@@ -976,7 +1052,7 @@ class ProfilesTest < Minitest::Test
   end
 
   def test_re_upping_same_profile_does_not_tear_down
-    _, runner = make_runner(PROFILED_YAML, profile: 'local')
+    _, runner = make_runner(PROFILED_YAML, profiles: 'local')
     up!(runner)
     wait_for_fg('w', 'sleep')
     pid_before = Mxup::Tmux.list_panes(session).first[:pid]

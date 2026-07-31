@@ -9,6 +9,7 @@
 #
 # Internals are organised into focused modules under lib/mxup/:
 #   Config / Window / PaneGroup / WaitSpec   — pure data
+#   Migrations                               — config format history (`mxup migrations`)
 #   EnvFile                                  — required_env validation + .env scaffolding
 #   Tmux                                     — thin tmux(1) wrapper
 #   Launcher                                 — per-window launcher scripts
@@ -33,6 +34,7 @@ module Mxup
 end
 
 require_relative 'mxup/config'
+require_relative 'mxup/migrations'
 require_relative 'mxup/env_file'
 require_relative 'mxup/tmux'
 require_relative 'mxup/launcher'

@@ -10,9 +10,11 @@
 class Mxup < Formula
   desc "Declarative tmux session manager with reconciliation"
   homepage "https://github.com/Recognized/mxup"
-  url "https://github.com/Recognized/mxup/archive/refs/tags/v1.0.0.tar.gz"
-  # Recompute when the v1.0.0 tag is pushed (the release workflow rewrites both
-  # this and `url` in the tap; this template only has to point at the version).
+  url "https://github.com/Recognized/mxup/archive/refs/tags/v1.0.1.tar.gz"
+  # Stale by construction: this hash covers the release tarball, which contains
+  # this file, so it cannot be correct in the commit being tagged. The release
+  # workflow rewrites both it and `url` in the tap; here only the version in
+  # `url` is meaningful (PackagingTest checks it tracks Mxup::VERSION).
   sha256 "aa5a7b7f1084c27f81636a02e0650cb7de29af2389f6165a37d5d08dd18ac2fb"
   license "MIT"
   head "https://github.com/Recognized/mxup.git", branch: "main"

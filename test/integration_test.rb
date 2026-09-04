@@ -1139,3 +1139,39 @@ class LegacyFormatProfilesTest < Minitest::Test
     refute_includes window_names, 'kit'
   end
 end
+
+# ---------------------------------------------------------------------------
+# bin/mxup — the installed entry point actually dispatches
+# ---------------------------------------------------------------------------
+
+# Regression guard for a packaging bug that shipped silently in 0.3.x and
+# 1.0.0: `bin/mxup` ended in `... if __FILE__ == $PROGRAM_NAME`, which is false
+# under RubyGems' generated wrapper (it `load`s this file while $PROGRAM_NAME
+# points at the wrapper). Every `gem install mxup` therefore produced a CLI
+# that exited 0 and did nothing. Homebrew's wrapper execs the file directly, so
+# the formula worked and hid it — hence a test for *both* invocation paths.
+class ExecutableEntryPointTest < Minitest::Test
+  BIN = File.expand_path('../bin/mxup', __dir__)
+
+  def run_bin(*argv)
+    IO.popen([RbConfig.ruby, *argv], err: [:child, :out], &:read)
+  end
+
+  # How RubyGems' wrapper invokes it: loaded, with $PROGRAM_NAME elsewhere.
+  def test_dispatches_when_loaded_under_a_different_program_name
+    out = run_bin('-e', "load #{BIN.inspect}", '--', '--version')
+    assert_match(/mxup #{Regexp.escape(Mxup::VERSION)}/, out,
+                 'the gem-installed CLI must actually run')
+  end
+
+  # How Homebrew's wrapper invokes it: as the program itself.
+  def test_dispatches_when_run_directly
+    assert_match(/mxup #{Regexp.escape(Mxup::VERSION)}/, run_bin(BIN, '--version'))
+  end
+
+  def test_a_real_command_reaches_the_cli_when_loaded
+    out = run_bin('-e', "load #{BIN.inspect}", '--', 'migrations')
+    assert_match(/0\.x -> 1\.x/, out,
+                 'not just --version: subcommands dispatch too'    )
+  end
+end

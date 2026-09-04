@@ -7,4 +7,9 @@ $LOAD_PATH.unshift(lib) unless $LOAD_PATH.include?(lib)
 
 require 'mxup'
 
-Mxup::CLI.new.run(ARGV) if __FILE__ == $PROGRAM_NAME
+# No `__FILE__ == $PROGRAM_NAME` guard: this file is only ever an entry point,
+# and RubyGems' generated wrapper `load`s it with $PROGRAM_NAME pointing at the
+# wrapper — so the guard was false for every `gem install` and the CLI silently
+# did nothing. Homebrew's wrapper execs this file directly, which is why the
+# formula kept working and hid it.
+Mxup::CLI.new.run(ARGV)

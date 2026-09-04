@@ -127,9 +127,15 @@ module IntegrationHelpers
   # Write a YAML config that always uses the per-test session name and
   # return a ready-to-use [config, runner] pair. The YAML should omit the
   # top-level `session:` line; we prepend it automatically.
-  def make_runner(yaml, dry_run: false, layout: nil, profiles: nil)
-    body = "session: #{@session}\n#{yaml}"
-    config = Mxup::Config.new(write_yaml(body), profiles: profiles)
+  #
+  # `pin_version: false` leaves out `mxup_version` so the config is read as the
+  # pre-1.0 format, the way a config written for 0.3.1 still is.
+  def make_runner(yaml, dry_run: false, layout: nil, profiles: nil, pin_version: true)
+    body   = "session: #{@session}\n#{yaml}"
+    path   = write_yaml(body, pin_version: pin_version)
+    config = nil
+    # Format 0 configs with profiles print a deprecation notice to stderr.
+    capture_io { config = Mxup::Config.new(path, profiles: profiles) }
     [config, Mxup::Runner.new(config, dry_run: dry_run, layout: layout)]
   end
 
@@ -1063,5 +1069,73 @@ class ProfilesTest < Minitest::Test
     pid_after = Mxup::Tmux.list_panes(session).first[:pid]
     assert_equal pid_before, pid_after,
                  're-up of the same profile should not restart panes'
+  end
+end
+
+# ---------------------------------------------------------------------------
+# A config written for mxup 0.3.1 — no `mxup_version` — brought up for real
+# ---------------------------------------------------------------------------
+
+# The compatibility promise, end to end in tmux: an old config runs the
+# session it always ran. Under format 1 the same text would start only `w`,
+# because `api` and `kit` are in no profile's window list.
+class LegacyFormatProfilesTest < Minitest::Test
+  include IntegrationHelpers
+
+  LEGACY_YAML = <<~YAML.freeze
+    windows:
+      api: { root: /tmp, command: sleep 600 }
+      w:   { root: /tmp, command: sleep 600 }
+      kit: { root: /tmp, command: sleep 600 }
+    profiles:
+      local: {}
+      staging:
+        windows:
+          w:   { env: { MODE: staging } }
+          kit: ~
+    default_profile: local
+  YAML
+
+  def legacy_runner(profiles: nil)
+    make_runner(LEGACY_YAML, profiles: profiles, pin_version: false)
+  end
+
+  def test_an_empty_profile_still_brings_up_every_window
+    config, runner = legacy_runner(profiles: 'local')
+    assert_equal 0, config.format_major
+    up!(runner)
+    %w[api w kit].each { |n| wait_for_fg(n, 'sleep') }
+
+    assert_equal %w[api kit w], window_names.sort,
+                 'format 0 runs the whole `windows:` block'
+  end
+
+  def test_a_profile_drops_only_what_it_nulls_out
+    _, runner = legacy_runner(profiles: 'staging')
+    up!(runner)
+    %w[api w].each { |n| wait_for_fg(n, 'sleep') }
+
+    assert_equal %w[api w], window_names.sort,
+                 "'kit' is nulled out; 'api' is unmentioned and must still run"
+  end
+
+  def test_the_active_profile_is_stored_as_it_was_before
+    _, runner = legacy_runner(profiles: 'staging')
+    up!(runner)
+
+    assert_equal 'staging', Mxup::Tmux.show_environment(session, 'MXUP_PROFILE')
+  end
+
+  def test_switching_profile_still_tears_down_the_previous_one
+    _, local = legacy_runner(profiles: 'local')
+    up!(local)
+    wait_for_fg('kit', 'sleep')
+
+    _, staging = legacy_runner(profiles: 'staging')
+    out, = up!(staging)
+
+    assert_includes out, "Switching profile: 'local' -> 'staging'"
+    wait_for_fg('w', 'sleep')
+    refute_includes window_names, 'kit'
   end
 end

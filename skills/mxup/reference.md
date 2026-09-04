@@ -9,7 +9,7 @@ In order: `-f <path>` → `./.mxup/<name>.yml` → `~/.config/mxup/<name>.yml` �
 ## Example
 
 ```yaml
-mxup_version: '1'                   # required; mxup major this config targets (omitting it means 0)
+mxup_version: '1'                   # optional; config format generation (omitting it means 0, still supported)
 session: my-proj
 root: ~/app                         # optional; relative is resolved against the config file's dir
 setup: |                            # optional; runs in every window before its command
@@ -62,10 +62,10 @@ profiles:                           # optional; additive slices, several selecta
 | Field      | Required | Notes                                                            |
 |------------|----------|------------------------------------------------------------------|
 | `session`  | yes      | tmux session name. Profiles must not override this.              |
-| `mxup_version` | effectively yes | mxup **major** version this config is written for (`'1'`). Runs only if the running major matches; minor and patch are free on both sides, because mxup bumps its major only when the config format breaks. **Omitting it means major 0** (the pre-1.0 format), so 1.x refuses a config without it. Only the major is read, so `'1'`, `'1.0'` and `'1.4.2'` are equivalent; majors compare numerically (`10.x` > `9.x`). Checked before any other validation, so a mismatch aborts with a hint pointing at `mxup migrations` instead of tripping over unknown keys. |
+| `mxup_version` | no | **Config format generation** this config is written for (`'1'`). mxup reads every generation up to its own, so **omitting it means major 0** (the pre-1.0 format) and the config keeps running unchanged — the declared major selects how `profiles:` is read, it is not a gate. Only a generation *newer* than the running mxup is refused. Only the major is read, so `'1'`, `'1.0'` and `'1.4.2'` are equivalent; majors compare numerically (`10.x` > `9.x`). Resolved before any other validation, so a config from the future says so instead of tripping over unknown keys. |
 | `setup`    | no       | Shell snippet run in every window before its `command`.          |
 | `root`     | no       | Base for relative window roots. Relative values are resolved against the config file's directory — except when the config sits inside a project-local `.mxup/` directory, where they're resolved against `.mxup/`'s parent (the project root). Supports `$VAR` / `${VAR}` env-var expansion (an unset variable is an error). |
-| `windows`  | yes      | Map of logical window name → window spec. Order matters. When profiles are declared this is a catalog: a window only runs if a selected profile includes it. |
+| `windows`  | yes      | Map of logical window name → window spec. Order matters. Under `mxup_version: '1'` with profiles declared this is a catalog: a window only runs if a selected profile includes it. Under format 0 (no `mxup_version`) every window here runs unless the active profile drops it with `~`. |
 | `layouts`  | no       | Named layouts. The first defined layout is the default.          |
 | `profiles` | no       | Named additive slices of `windows`; several can be selected at once. |
 | `default_profile` | no | Profile name, or list of names, selected when `--profile` is omitted. Defaults to the first declared profile. |
@@ -106,7 +106,9 @@ Common `split` values: `even-horizontal`, `even-vertical`, `main-horizontal`, `m
 
 ## Profile semantics
 
-Selection is **additive**. `-p` is repeatable and comma-separated (`-p a,b` == `-p a -p b`), and the live window set is the union of what the selected profiles include.
+Under `mxup_version: '1'`, selection is **additive**. `-p` is repeatable and comma-separated (`-p a,b` == `-p a -p b`), and the live window set is the union of what the selected profiles include.
+
+Under format 0 (no `mxup_version`) selection is **subtractive** and single: every window in `windows:` runs, the active profile overrides some and drops others with `~`, and `-p a,b` is rejected. `mxup migrations` prints the full comparison.
 
 - A window runs only if at least one selected profile lists it under `windows:`. Base windows nobody lists stay down.
 - `name: {}` includes a window as declared; a non-empty block includes it with per-key overrides; `name: ~` is an explicit **veto**.

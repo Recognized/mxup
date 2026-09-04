@@ -710,138 +710,128 @@ class ConfigMxupVersionTest < Minitest::Test
     Mxup::Config.new(path)
   end
 
-  # The major mxup is currently on, e.g. 1 for 1.0.0.
-  def running_major
-    Gem::Version.new(Mxup::VERSION).segments.first
+  # The newest config format generation mxup can read, e.g. 1 for mxup 1.x.
+  def current_format
+    Mxup::Config::CURRENT_FORMAT_MAJOR
   end
 
-  # Run a block with a stubbed Mxup::VERSION. Needed to exercise both
-  # mismatch directions: mxup is on major 0, so no *lower* major exists.
-  def with_mxup_version(fake)
-    original = Mxup::VERSION
-    Mxup.send(:remove_const, :VERSION)
-    Mxup.const_set(:VERSION, fake)
+  # Run a block with a stubbed newest-readable generation. Needed to exercise
+  # generations mxup doesn't have yet, and to check the numeric comparison at
+  # boundaries the single real generation can't reach.
+  def with_format_major(fake)
+    previous = [current_format, Mxup::Config::SUPPORTED_FORMAT_MAJORS]
+    set_format_consts(fake, (0..fake).freeze)
     yield
   ensure
-    Mxup.send(:remove_const, :VERSION)
-    Mxup.const_set(:VERSION, original)
+    set_format_consts(*previous)
   end
 
-  def test_absent_mxup_version_is_read_as_major_0
-    with_mxup_version('1.0.0') do
-      err = assert_raises(ArgumentError) { config_with('') }
-      assert_match(/declares no mxup_version/,            err.message)
-      assert_match(/read as the mxup 0\.x config format/,  err.message)
-      assert_match(/mxup 1\.x changed the config format/,  err.message)
-      assert_match(/mxup migrations/, err.message,
-                   'the gate should point at the migration guide')
+  def set_format_consts(current, supported)
+    Mxup::Config.send(:remove_const, :CURRENT_FORMAT_MAJOR)
+    Mxup::Config.const_set(:CURRENT_FORMAT_MAJOR, current)
+    Mxup::Config.send(:remove_const, :SUPPORTED_FORMAT_MAJORS)
+    Mxup::Config.const_set(:SUPPORTED_FORMAT_MAJORS, supported)
+  end
+
+  # --- the point of the mechanism: older configs keep working --------------
+
+  def test_absent_mxup_version_is_read_as_format_0
+    config = config_with('')
+    assert_equal 0, config.format_major
+    assert_equal 's', config.session,
+                 'a config written before the key existed must still load'
+  end
+
+  def test_every_generation_up_to_the_current_one_is_readable
+    (0..current_format).each do |major|
+      line = major.zero? ? '' : "mxup_version: '#{major}'"
+      assert_equal major, config_with(line).format_major,
+                   "format #{major} should be readable by mxup #{Mxup::VERSION}"
     end
   end
 
-  def test_absent_mxup_version_is_fine_on_major_0
-    with_mxup_version('0.9.9') do
-      assert_equal 's', config_with('').session
+  def test_an_older_generation_is_read_rather_than_refused
+    with_format_major(3) do
+      assert_equal 1, config_with("mxup_version: '1'").format_major,
+                   'an mxup that reads 3.x must still read a 1.x config'
     end
   end
 
-  def test_exactly_the_running_version_is_fine
-    assert_equal 's', config_with("mxup_version: '#{Mxup::VERSION}'").session
+  def test_current_generation_matches_the_running_major
+    assert_equal Gem::Version.new(Mxup::VERSION).segments.first, current_format,
+                 'generation N ships in mxup N.0.0'
+  end
+
+  # --- refusing only what it cannot read ----------------------------------
+
+  def test_newer_generation_aborts_with_an_update_hint
+    err = assert_raises(ArgumentError) { config_with("mxup_version: '#{current_format + 1}.0.0'") }
+    assert_match(/targets the mxup #{current_format + 1}\.x config format/, err.message)
+    assert_match(/reads up to #{current_format}\.x/, err.message)
+    assert_match(/brew upgrade mxup/, err.message)
+    assert_match(/gem update mxup/,   err.message)
+    refute_match(/mxup migrations/, err.message,
+                 'nothing to migrate — mxup is the thing that is behind')
+  end
+
+  # Generations compare numerically, not as strings: "10" sorts *before* "9"
+  # lexically, which would flip the decision in both directions.
+  def test_generation_10_is_newer_than_9
+    with_format_major(9) do
+      err = assert_raises(ArgumentError) { config_with("mxup_version: '10.0.0'") }
+      assert_match(/targets the mxup 10\.x config format/, err.message)
+      assert_match(/reads up to 9\.x/, err.message)
+    end
+  end
+
+  def test_generation_9_is_readable_by_an_mxup_that_reads_10
+    with_format_major(10) do
+      assert_equal 9, config_with("mxup_version: '9.0.0'").format_major,
+                   'numerically 9 < 10, even though "9" > "10" as strings'
+    end
+  end
+
+  def test_double_digit_generation_reads_itself
+    with_format_major(10) do
+      assert_equal 10, config_with("mxup_version: '10'").format_major
+      assert_equal 10, config_with("mxup_version: '10.2.3'").format_major
+    end
+  end
+
+  # --- how the value itself is read ---------------------------------------
+
+  def test_exactly_the_running_version_is_accepted
+    assert_equal current_format,
+                 config_with("mxup_version: '#{Mxup::VERSION}'").format_major
   end
 
   def test_bare_major_is_fine
-    assert_equal 's', config_with("mxup_version: '#{running_major}'").session
-    assert_equal 's', config_with("mxup_version: #{running_major}").session
+    assert_equal current_format, config_with("mxup_version: '#{current_format}'").format_major
+    assert_equal current_format, config_with("mxup_version: #{current_format}").format_major
   end
 
-  def test_any_minor_or_patch_on_the_running_major_is_fine
-    %W['#{running_major}.0' '#{running_major}.0.0'
-       '#{running_major}.99' '#{running_major}.99.99'].each do |v|
-      assert_equal 's', config_with("mxup_version: #{v}").session,
-                   "#{v} shares the running major and should be accepted"
-    end
-  end
-
-  def test_newer_major_aborts_with_an_update_hint
-    with_mxup_version('1.4.2') do
-      err = assert_raises(ArgumentError) { config_with("mxup_version: '2.0.0'") }
-      assert_match(/targets the mxup 2\.x config format/, err.message)
-      assert_match(/mxup 1\.4\.2 is running/,             err.message)
-      assert_match(/brew upgrade mxup/, err.message)
-      assert_match(/gem update mxup/,   err.message)
-    end
-  end
-
-  def test_older_major_aborts_and_suggests_migrating_the_config
-    with_mxup_version('2.1.0') do
-      err = assert_raises(ArgumentError) { config_with("mxup_version: '1.7.3'") }
-      assert_match(/targets the mxup 1\.x config format/,   err.message)
-      assert_match(/mxup 2\.x changed the config format/,   err.message)
-      assert_match(/mxup migrations/,                       err.message)
-      assert_match(/set mxup_version to\n?\s*'2'/,          err.message)
-      assert_match(/gem install mxup -v '~> 1\.0'/,         err.message)
-    end
-  end
-
-  # Majors compare numerically, not as strings: "10" sorts *before* "9"
-  # lexically, which would flip both mismatch messages.
-  def test_major_10_config_on_major_1_mxup_asks_to_update_mxup
-    with_mxup_version('1.0.0') do
-      err = assert_raises(ArgumentError) { config_with("mxup_version: '10.0.0'") }
-      assert_match(/targets the mxup 10\.x config format/, err.message)
-      assert_match(/Update mxup/, err.message,
-                   '10 is newer than 1, so mxup is the thing that is behind')
-      refute_match(/changed the config format/, err.message)
-    end
-  end
-
-  def test_major_10_config_on_major_9_mxup_asks_to_update_mxup
-    with_mxup_version('9.0.0') do
-      err = assert_raises(ArgumentError) { config_with("mxup_version: '10.0.0'") }
-      assert_match(/targets the mxup 10\.x config format/, err.message)
-      assert_match(/Update mxup/, err.message,
-                   'numerically 10 > 9, even though "10" < "9" as strings')
-    end
-  end
-
-  def test_major_9_config_on_major_10_mxup_asks_to_migrate_the_config
-    with_mxup_version('10.0.0') do
-      err = assert_raises(ArgumentError) { config_with("mxup_version: '9.0.0'") }
-      assert_match(/targets the mxup 9\.x config format/,  err.message)
-      assert_match(/mxup 10\.x changed the config format/, err.message)
-      assert_match(/gem install mxup -v '~> 9\.0'/,        err.message)
-    end
-  end
-
-  def test_double_digit_major_matches_itself
-    with_mxup_version('10.2.3') do
-      assert_equal 's', config_with("mxup_version: '10'").session
-      assert_equal 's', config_with("mxup_version: '10.0.0'").session
+  def test_minor_and_patch_are_decoration
+    %W['#{current_format}.0' '#{current_format}.0.0'
+       '#{current_format}.99' '#{current_format}.99.99'].each do |v|
+      assert_equal current_format, config_with("mxup_version: #{v}").format_major,
+                   "#{v} names the current generation and should be read as it"
     end
   end
 
   # '1.10' is major 1 — a multi-digit *minor* must not be read as the major.
   def test_multi_digit_minor_does_not_shift_the_major
-    with_mxup_version('1.0.0') do
-      assert_equal 's', config_with("mxup_version: '1.10.0'").session
+    with_format_major(1) do
+      assert_equal 1, config_with("mxup_version: '1.10.0'").format_major
     end
   end
 
-  def test_a_minor_bump_never_breaks_a_config
-    with_mxup_version('1.9.0') do
-      assert_equal 's', config_with("mxup_version: '1.0.0'").session,
-                   'only a major bump may reject a config'
+  def test_generation_resolves_before_unknown_key_validation
+    err = assert_raises(ArgumentError) do
+      config_with("mxup_version: '#{current_format + 1}.0.0'", 'a_key_from_the_future: yes')
     end
-  end
-
-  def test_version_gate_runs_before_unknown_key_validation
-    with_mxup_version('1.0.0') do
-      err = assert_raises(ArgumentError) do
-        config_with("mxup_version: '2.0.0'", 'a_key_from_the_future: yes')
-      end
-      assert_match(/config format/, err.message,
-                   'a config for another major should say so, not "unknown key"')
-      refute_match(/unknown key/, err.message)
-    end
+    assert_match(/config format/, err.message,
+                 'a config for a newer generation should say so, not "unknown key"')
+    refute_match(/unknown key/, err.message)
   end
 
   def test_malformed_version_string_is_rejected
@@ -1384,6 +1374,258 @@ class ConfigProfilesTest < Minitest::Test
     YAML
     assert_equal %w[base only-here], config.windows.map(&:name)
     assert_equal 'echo hi',          config.window_by_name('only-here').command
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Config — profiles under the 0.x format (no `mxup_version`)
+# ---------------------------------------------------------------------------
+
+# A config written for mxup 0.3.1 or earlier declares no `mxup_version`, and
+# must keep the profile semantics it was written against: they are
+# *subtractive*, so every window in `windows:` runs and the one active profile
+# overrides some of them and drops others with `~`. These tests pin that
+# contract; the additive format 1 behaviour is covered by ConfigProfilesTest
+# above.
+class ConfigLegacyProfilesTest < Minitest::Test
+  include TestHelpers::TmpDir
+
+  BASE = <<~YAML
+    session: legacy
+    setup: echo base
+    windows:
+      api: { root: /tmp, command: run-api }
+      web: { root: /tmp, command: run-web, env: { A: '1', B: '2' } }
+      kit: { root: /tmp, command: run-kit }
+    layouts:
+      main:
+        pair: { panes: [api, web] }
+        solo: { panes: [kit] }
+    profiles:
+      local: {}
+      staging:
+        setup: echo staging
+        windows:
+          web: { command: run-web-staging, env: { B: override } }
+          kit: ~
+    default_profile: local
+  YAML
+
+  # `pin_version: false` is the whole point of this class: no `mxup_version` is
+  # injected, so the file is read as format 0 exactly as a user's old one is.
+  # The deprecation notice goes to stderr, so swallow it here — the tests that
+  # care about it below assert on it directly.
+  def legacy_config(yaml = BASE, profiles: nil)
+    path   = write_yaml(yaml, pin_version: false)
+    config = nil
+    capture_io { config = Mxup::Config.new(path, profiles: profiles) }
+    config
+  end
+
+  def window_names(config)
+    config.windows.map(&:name)
+  end
+
+  def test_a_config_without_the_key_is_read_as_format_0
+    assert_equal 0, legacy_config.format_major
+  end
+
+  # The heart of the compatibility promise, and the one place where reading a
+  # 0.x config as format 1 would silently run a different session.
+  def test_a_profile_that_lists_nothing_runs_every_window
+    config = legacy_config(profiles: ['local'])
+    assert_equal %w[api web kit], window_names(config)
+    assert_equal 'run-web', config.window_by_name('web').command,
+                 'an empty profile overrides nothing'
+  end
+
+  def test_a_window_no_profile_mentions_still_runs
+    config = legacy_config(profiles: ['staging'])
+    assert_includes window_names(config), 'api',
+                    'format 0 windows run unless the profile drops them'
+  end
+
+  def test_profile_overrides_merge_onto_the_base_window
+    web = legacy_config(profiles: ['staging']).window_by_name('web')
+    assert_equal 'run-web-staging', web.command
+    assert_equal({ 'A' => '1', 'B' => 'override' }, web.env,
+                 'env merges entry by entry rather than replacing')
+  end
+
+  def test_null_drops_the_window_for_that_profile
+    refute_includes window_names(legacy_config(profiles: ['staging'])), 'kit'
+  end
+
+  def test_dropping_a_window_prunes_it_from_layout_groups
+    groups = legacy_config(profiles: ['staging']).groups_for('main')
+    assert_equal %w[pair], groups.map(&:name),
+                 "the 'solo' group held only the dropped window, so it goes"
+    assert_equal %w[api web], groups.first.window_names
+  end
+
+  def test_scalar_keys_replace_their_base_value
+    assert_equal 'echo staging', legacy_config(profiles: ['staging']).setup
+    assert_equal 'echo base',    legacy_config(profiles: ['local']).setup
+  end
+
+  def test_default_profile_is_used_when_none_is_requested
+    assert_equal %w[local], legacy_config.profiles
+  end
+
+  def test_the_first_profile_wins_when_no_default_is_declared
+    config = legacy_config(<<~YAML)
+      session: legacy
+      windows:
+        a: { root: /tmp, command: ca }
+      profiles:
+        alpha: {}
+        beta: { setup: echo beta }
+    YAML
+    assert_equal %w[alpha], config.profiles
+  end
+
+  def test_a_profile_may_declare_a_window_absent_from_the_base
+    config = legacy_config(<<~YAML, profiles: ['extra'])
+      session: legacy
+      windows:
+        a: { root: /tmp, command: ca }
+      profiles:
+        extra:
+          windows:
+            z: { root: /tmp, command: cz }
+    YAML
+    assert_equal %w[a z], window_names(config)
+  end
+
+  def test_profile_live_env_merges_over_the_base_per_variable
+    config = legacy_config(<<~YAML, profiles: ['p1'])
+      session: legacy
+      live_env: { TOK: 'echo t1', OTHER: 'echo o' }
+      windows:
+        a: { root: /tmp, command: ca, live_env: [TOK] }
+      profiles:
+        p1: { live_env: { TOK: 'echo p1tok' } }
+    YAML
+    assert_equal({ 'TOK' => 'echo p1tok', 'OTHER' => 'echo o' }, config.live_env)
+  end
+
+  # `session` is not a profile key, so the key check rejects it before the
+  # dedicated "profiles share one session" message can fire. 0.3.1 ordered the
+  # two checks the same way and produced the same wording.
+  def test_a_profile_may_not_override_session
+    err = assert_raises(ArgumentError) do
+      legacy_config(<<~YAML, profiles: ['p'])
+        session: legacy
+        windows:
+          a: { root: /tmp, command: ca }
+        profiles:
+          p: { session: other }
+      YAML
+    end
+    assert_match(/profile 'p': unknown key\(s\) "session"/, err.message)
+  end
+
+  def test_an_unknown_profile_name_is_rejected
+    err = assert_raises(ArgumentError) { legacy_config(profiles: ['nope']) }
+    assert_match(/Unknown profile\(s\) 'nope'/, err.message)
+    assert_match(/local, staging/, err.message)
+  end
+
+  # A layout pane naming a window that was never declared stayed an error in
+  # 0.3.1 — only the windows a profile *drops* are pruned, so a typo is still
+  # a typo rather than being silently swallowed.
+  def test_a_layout_pane_naming_an_undeclared_window_is_still_an_error
+    err = assert_raises(ArgumentError) do
+      legacy_config(<<~YAML, profiles: ['p'])
+        session: legacy
+        windows:
+          a: { root: /tmp, command: ca }
+        layouts:
+          main: { g: { panes: [a, typo] } }
+        profiles:
+          p: { windows: { a: {} } }
+      YAML
+    end
+    assert_match(/window 'typo' not found in windows/, err.message)
+  end
+
+  # The one deliberate difference from 0.3.1, which built a Config with no
+  # windows and left `mxup up` to make an empty session out of it.
+  def test_a_profile_that_drops_every_window_is_an_error
+    err = assert_raises(ArgumentError) do
+      legacy_config(<<~YAML, profiles: ['empty'])
+        session: legacy
+        windows:
+          a: { root: /tmp, command: ca }
+        profiles:
+          empty: { windows: { a: ~ } }
+      YAML
+    end
+    assert_equal 'Config declares no windows', err.message,
+                 'the format 1 wording is about profiles opting in; not this'
+  end
+
+  # --- format 1 features refused rather than half-applied -----------------
+
+  def test_selecting_several_profiles_is_rejected_with_a_migration_hint
+    err = assert_raises(ArgumentError) { legacy_config(profiles: ['local,staging']) }
+    assert_match(/selects 2 profiles/,      err.message)
+    assert_match(/read as the 0\.x format/,  err.message)
+    assert_match(/mxup migrations/,          err.message)
+    assert_match(/mxup_version: '1'/,        err.message)
+  end
+
+  def test_a_default_profile_list_is_rejected_with_a_migration_hint
+    err = assert_raises(ArgumentError) do
+      legacy_config(<<~YAML)
+        session: legacy
+        windows:
+          a: { root: /tmp, command: ca }
+        profiles:
+          p: {}
+          q: {}
+        default_profile: [p, q]
+      YAML
+    end
+    assert_match(/default_profile lists 2 profiles/, err.message)
+    assert_match(/mxup_version: '1'/,                err.message)
+  end
+
+  # --- the deprecation notice ---------------------------------------------
+
+  def test_a_profile_using_config_is_told_which_meaning_it_gets
+    path = write_yaml(BASE, pin_version: false)
+    _, err = capture_io { Mxup::Config.new(path) }
+    assert_match(/0\.x meaning/,      err)
+    assert_match(/mxup migrations/,   err)
+    assert_match(/mxup_version: '1'/, err)
+  end
+
+  # Without `profiles:` the two generations are identical, so there is nothing
+  # to warn about and nothing the user would change.
+  def test_a_config_without_profiles_is_not_warned
+    path = write_yaml(<<~YAML, pin_version: false)
+      session: legacy
+      windows:
+        a: { root: /tmp, command: ca }
+    YAML
+    _, err = capture_io { Mxup::Config.new(path) }
+    assert_empty err
+  end
+
+  def test_pinning_format_0_explicitly_is_not_warned
+    path = write_yaml(<<~YAML, pin_version: false)
+      mxup_version: '0'
+      session: legacy
+      windows:
+        a: { root: /tmp, command: ca }
+      profiles:
+        p: {}
+    YAML
+    config = nil
+    _, err = capture_io { config = Mxup::Config.new(path) }
+    assert_equal 0, config.format_major
+    assert_empty err, 'an explicit 0 is a deliberate choice, not an oversight'
   end
 end
 
@@ -2926,10 +3168,13 @@ class MigrationsTest < Minitest::Test
     out.string
   end
 
-  def test_covers_every_major_bump_up_to_the_running_one
-    running = Gem::Version.new(Mxup::VERSION).segments.first
-    assert_equal (1..running).to_a, Mxup::Migrations::ENTRIES.map { |e| e[:to] },
-                 'every major above 0 needs an entry explaining what its format changed'
+  # Every generation mxup can read, apart from the original, needs an entry
+  # saying what it changed — that list is what `mxup migrations` prints and
+  # what the profile deprecation notice points a 0.x config at.
+  def test_covers_every_readable_generation_above_the_first
+    assert_equal (1..Mxup::Config::CURRENT_FORMAT_MAJOR).to_a,
+                 Mxup::Migrations::ENTRIES.map { |e| e[:to] },
+                 'every generation above 0 needs an entry explaining what it changed'
   end
 
   def test_entries_form_an_unbroken_chain

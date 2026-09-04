@@ -24,11 +24,12 @@
 # Parameterize via env vars:
 #   DOCKER_PROFILES=core mxup up myapp-dev
 
-# The mxup major version this config's format targets. Required: a file
-# without it is read as the pre-1.0 format and refused. mxup runs the file
-# only if its own major matches; minor and patch don't matter, because the
-# major is bumped only when the config format breaks. Run `mxup migrations`
-# to see what each major changed and how to update a config.
+# The config format generation this file is written for. Optional: mxup reads
+# every generation up to its own, so a file without this key is read as the
+# pre-1.0 format (major 0) and keeps working. Declaring '1' is what opts this
+# file in to the 1.x format — most visibly, additive profiles (see the bottom
+# of this file). Only the major is read; minor and patch don't matter. Run
+# `mxup migrations` to see what each generation changed.
 mxup_version: '1'
 
 session: myapp-dev

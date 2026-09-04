@@ -129,7 +129,7 @@ windows:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `session` | yes | tmux session name |
-| `mxup_version` | no | mxup major version this config is written for; must match the running major (see [Pinning a config-format version](#pinning-a-config-format-version)) |
+| `mxup_version` | no | Config format generation this config is written for. Omit it and the config is read as the pre-1.0 format, which keeps working (see [Config format versions](#config-format-versions)) |
 | `setup` | no | Shell snippet prepended to every window's command |
 | `root` | no | Base directory for relative window `root` values. Relative paths resolve against the config file's directory — or, if the config lives in a project-local `.mxup/` directory, against `.mxup/`'s parent (the project root). `~` and absolute paths are kept as-is. Supports `$VAR` / `${VAR}` env-var expansion (an unset variable is an error). |
 | `required_env` | no | Env vars that must be filled in before `mxup up` will start (see [Required env vars](#required-env-vars)) |
@@ -145,52 +145,63 @@ Per window:
 | `wait_for` | no | Readiness check to pass before running command (see below) |
 | `commands` | no | Map of named one-off commands runnable via `mxup <config> <window>:<name>` (see [Named commands](#named-commands-mxup-configwindowname)) |
 
-### Pinning a config-format version
+### Config format versions
 
-Every config declares the mxup **major** version it was written for. mxup
-runs it only when its own major matches; minor and patch are free on both
-sides.
+`mxup_version` names the **config format generation** a config is written
+for, and mxup reads every generation up to its own:
 
 ```yaml
 mxup_version: '1'
 session: my-project
 ```
 
-That works with mxup `1.0.0`, `1.2.5` and `1.30.0` alike, and is refused by
-`0.x` and `2.x`. Only the major is read, so `'1'`, `'1.0'` and `'1.4.2'` all
-pin the same thing — write whichever reads best. Majors compare
-numerically, so `10.x` is newer than `9.x`.
+Only the major is read, so `'1'`, `'1.0'` and `'1.4.2'` all name the same
+generation — write whichever reads best. Majors compare numerically, so
+`10.x` is newer than `9.x`.
 
-This is backed by a versioning promise: **mxup bumps its major version only
-when the config format changes in a breaking way.** A minor or patch
-release can therefore never reject a config that a previous release
-accepted.
+**Omitting the key is fine, and always will be.** A config with no
+`mxup_version` is read as the pre-1.0 format, major 0 — including the way
+its [profiles](#profiles) work — so every config written for `0.3.1` or
+earlier keeps running under `1.x` untouched. Nothing to migrate, no flag to
+pass.
 
-**The key is effectively required from 1.0 on.** A config that omits it is
-read as the pre-1.0 format — major 0 — and refused by `1.x`, because the
-0.x → 1.x profile change would otherwise alter what your session runs
-without saying so:
+Two things follow from that:
 
-```
-$ mxup up my-project
-This config declares no mxup_version, so it is read as the mxup 0.x config format, but mxup 1.0.0 is running.
-mxup 1.x changed the config format. Run `mxup migrations` to see
-what changed and how to update this config, then set mxup_version to
-'1'. To keep the config as-is, install the major it was written for:
-  gem install mxup -v '~> 0.0'
-```
+- **Upgrading mxup never forces a config rewrite.** A new generation ships
+  with a new mxup major, and older generations keep being read. `mxup_version`
+  selects how your config is interpreted; it is not a gate that locks you out.
+- **The generation is a choice, not a version check.** Set `mxup_version: '1'`
+  when you want the 1.x format's behaviour — [additive
+  profiles](#profiles), and selecting several at once. Until then your config
+  behaves the way it always did.
 
-Every command checks this before anything else, so a mismatch explains
-itself instead of failing on a key it doesn't recognise. Running an mxup
-that's *behind* the config points at mxup instead:
+The one thing mxup can't read is a config from the *future* — a generation
+newer than it knows about:
 
 ```
 $ mxup up my-project
-This config targets the mxup 2.x config format, but mxup 1.4.2 is running.
-Update mxup, then try again:
+This config targets the mxup 2.x config format, but mxup 1.0.0
+reads up to 1.x. Update mxup, then try again:
   brew upgrade mxup   # if installed via Homebrew
   gem update mxup     # if installed via RubyGems
 ```
+
+That's resolved before any other validation, so such a config says so
+instead of failing on a key it doesn't recognise.
+
+Because format 0 and format 1 read the same `profiles:` block differently,
+a config that uses profiles and hasn't picked a generation is told which
+meaning it's getting, once per command, on stderr:
+
+```
+mxup: reading `profiles:` with the 0.x meaning (every window in `windows:` runs;
+the profile overrides some and drops others with `~`). Run `mxup migrations`,
+then set `mxup_version: '1'` to switch to additive profiles.
+```
+
+Configs with no `profiles:` block stay silent — the two generations are
+identical for them. So does one that pins `mxup_version: '0'`, which says
+the 0.x reading is deliberate.
 
 ### What each major changed (`mxup migrations`)
 
@@ -218,9 +229,11 @@ mxup 1.0.0 — config format changes by major version.
              include it with overrides. …
 ```
 
-One caveat this can't solve retroactively: mxup versions released before
-`mxup_version` existed (0.3.1 and earlier) don't know the key, so they
-report it as an unknown top-level key instead of printing the hint above.
+One caveat this can't solve retroactively, and it points the other way:
+mxup versions released before `mxup_version` existed (0.3.1 and earlier)
+don't know the key, so a config carrying `mxup_version: '1'` is refused by
+an *old* mxup as an unknown top-level key. New mxup reading old configs is
+the direction that's seamless.
 
 ### Wait-for checks
 
@@ -437,7 +450,13 @@ Profiles are **additive slices** of the `windows:` block: each profile
 lists the windows it runs, and you can select as many as you like at
 once. The live selection is the union of what those profiles include.
 
+This describes the `1.x` config format, so the config declares it with
+[`mxup_version`](#config-format-versions). A config that omits the key
+keeps the older, subtractive meaning — see [Profiles in the 0.x
+format](#profiles-in-the-0x-format) below.
+
 ```yaml
+mxup_version: '1'
 session: my-project
 
 windows:                         # a catalog; nothing here runs on its own
@@ -562,6 +581,39 @@ matter — `-p a,b` and `-p b,a` are the same live stack, so re-running
 either leaves the panes alone. `mxup status` always shows the currently
 live selection in its header.
 
+#### Profiles in the 0.x format
+
+A config with no [`mxup_version`](#config-format-versions) — anything
+written for mxup `0.3.1` or earlier — keeps the profile semantics it was
+written against. They are **subtractive**, and the differences are worth
+knowing if you're reading the section above with an old config in hand:
+
+| | 0.x format (no `mxup_version`) | 1.x format (`mxup_version: '1'`) |
+|---|---|---|
+| `windows:` | the live set — everything in it runs | a catalog — nothing runs until a profile opts in |
+| A profile listing nothing (`staging: {}`) | runs every window, unchanged | runs nothing |
+| A window no profile mentions | runs | stays down |
+| `name: ~` in a profile | drops that window | vetoes it; collides with a profile that includes it |
+| Profiles selected at once | exactly one | any number, unioned |
+| `default_profile` | one name | a name or a list |
+
+Everything else — `setup`, `root` and `layouts` replacing their base
+value, `live_env` merging per variable, `env` and `commands` merging entry
+by entry, the ban on overriding `session` — behaves the same in both.
+
+So under a 0.x config, `-p` takes a single profile:
+
+```bash
+mxup up my-project -p staging      # fine
+mxup up my-project -p a,b          # rejected: multi-select is a 1.x feature
+```
+
+To move a config to the 1.x format, run `mxup migrations`, list the
+windows each profile should run, then add `mxup_version: '1'`. There's no
+deadline: mxup goes on reading the 0.x format. The one thing that changed
+is that a profile which drops *every* window is now an error ("Config
+declares no windows") rather than an empty session.
+
 ## Commands
 
 | Command | Description |
@@ -676,10 +728,10 @@ session is up, and won't disturb the long-running process. (The window's
 ## Releasing
 
 **Versioning promise.** The major version is bumped **only** when the config
-format changes in a breaking way — a config that a release accepts is
-accepted by every later release sharing its major. This is what makes
-[`mxup_version`](#pinning-a-config-format-version) a major-only check.
-Additive config features (new optional keys) go in a minor release.
+format gains a new generation, and every older generation goes on being read
+— so a config that any release accepts is accepted by every later release,
+whatever its major. That's what [`mxup_version`](#config-format-versions)
+selects. Additive config features (new optional keys) go in a minor release.
 
 Releases are automated by `.github/workflows/release.yml`. To cut a new version:
 

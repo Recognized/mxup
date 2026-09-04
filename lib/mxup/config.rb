@@ -7,15 +7,33 @@ require_relative 'env_file'
 module Mxup
   # Parsed mxup YAML config. Pure data; no tmux or filesystem side effects.
   #
-  # Profiles (optional): a config may declare a `profiles:` map, and any number
-  # of them may be selected at once. Selection is *additive*: the base
-  # `windows:` block is a catalog, and a window only runs when at least one
-  # selected profile opts in to it. Several profiles opting in to the same
-  # window is fine; two of them overriding the same setting differently is a
-  # collision and aborts with an explanation. The merged result is applied
-  # before the rest of the Config is built — so the rest of the system
-  # (Launcher, Reconciler, StatusView…) never has to know about profiles.
+  # Config format generations: `mxup_version` names the generation a config was
+  # written for, and mxup reads every generation up to its own — so upgrading
+  # mxup never forces a config rewrite. The declared major selects how
+  # `profiles:` is read; nothing else in the format differs between them.
+  #
+  # Profiles (optional): a config may declare a `profiles:` map. What selecting
+  # one means depends on the generation:
+  #
+  # * Format 1 (`mxup_version: '1'`) — *additive*, and any number of profiles
+  #   may be selected at once. The base `windows:` block is a catalog, and a
+  #   window only runs when at least one selected profile opts in to it.
+  #   Several profiles opting in to the same window is fine; two of them
+  #   overriding the same setting differently is a collision and aborts with an
+  #   explanation.
+  # * Format 0 (no `mxup_version` — every config written for 0.3.1 or earlier)
+  #   — *subtractive*, one profile at a time. Every window in `windows:` runs;
+  #   the active profile overrides some of them and drops others with `~`.
+  #
+  # Either way the merged result is applied before the rest of the Config is
+  # built — so the rest of the system (Launcher, Reconciler, StatusView…) never
+  # has to know about profiles or generations.
   class Config
+    # Config format generations this mxup can read. Generation N ships in mxup
+    # N.0.0 and every older one keeps working, so this range only ever grows.
+    CURRENT_FORMAT_MAJOR    = 1
+    SUPPORTED_FORMAT_MAJORS = (0..CURRENT_FORMAT_MAJOR).freeze
+
     KNOWN_TOP_LEVEL_KEYS    = %w[mxup_version session setup root live_env required_env windows layouts profiles default_profile].freeze
     KNOWN_WINDOW_KEYS       = %w[root command env wait_for live_env commands].freeze
     KNOWN_LAYOUT_GROUP_KEYS = %w[panes split].freeze
@@ -31,13 +49,13 @@ module Mxup
 
     attr_reader :session, :setup, :root, :windows, :layouts, :layout_names,
                 :profiles, :profile_names, :default_profiles, :live_env,
-                :live_env_dir, :required_env, :env_file_path
+                :live_env_dir, :required_env, :env_file_path, :format_major
 
     # `profiles` accepts nil, a single name, or a list; `-p a,b` and
     # `-p a -p b` both arrive here as the same selection.
     def initialize(path, profiles: nil)
       raw = YAML.safe_load(File.read(path), permitted_classes: [Symbol])
-      require_mxup_version!(raw)
+      @format_major = resolve_format_major!(raw)
       validate_keys!(raw, KNOWN_TOP_LEVEL_KEYS, 'top level')
       resolve_profiles!(raw, profiles)
       @session      = raw.fetch('session')
@@ -98,22 +116,28 @@ module Mxup
 
     private
 
-    # A config declares the mxup major version it was written for. mxup runs it
-    # only when its own major matches — minor and patch are free on both sides,
-    # because the major is bumped only when the config format breaks. Checked
-    # before any other validation, so a mismatch explains itself instead of
-    # tripping over a key this version doesn't know.
-    def require_mxup_version!(raw)
-      return unless raw.is_a?(Hash)
+    # A config declares the format generation it was written for, and mxup
+    # reads every generation up to its own. The declared major therefore
+    # *selects* the profile semantics rather than gating the config out, so an
+    # mxup upgrade never forces a config rewrite; only a config aimed at a
+    # newer mxup is refused. Resolved before any other validation, so such a
+    # config explains itself instead of tripping over a key it doesn't know.
+    def resolve_format_major!(raw)
+      @format_pinned = false
+      return CURRENT_FORMAT_MAJOR unless raw.is_a?(Hash)
 
       declared = raw['mxup_version']
       # No `mxup_version` means the config predates the key, which only existed
       # from major 1 on — so it is read as the original format, major 0.
+      @format_pinned = !declared.nil?
       wanted   = declared.nil? ? 0 : parse_mxup_major(declared)
-      running  = Gem::Version.new(VERSION).segments.first
-      return if wanted == running
+      return wanted if SUPPORTED_FORMAT_MAJORS.include?(wanted)
 
-      raise ArgumentError, mxup_version_mismatch(wanted, running, declared)
+      raise ArgumentError, format_from_the_future(wanted)
+    end
+
+    def legacy_format?
+      @format_major.zero?
     end
 
     def parse_mxup_major(declared)
@@ -131,32 +155,15 @@ module Mxup
       Gem::Version.new(declared.to_s).segments.first
     end
 
-    def mxup_version_mismatch(wanted, running, declared)
-      subject =
-        if declared.nil?
-          "This config declares no mxup_version, so it is read as the " \
-          "mxup #{wanted}.x config format"
-        else
-          "This config targets the mxup #{wanted}.x config format"
-        end
-      header = "#{subject}, but mxup #{VERSION} is running."
-
-      if wanted > running
-        <<~MSG.chomp
-          #{header}
-          Update mxup, then try again:
-            brew upgrade mxup   # if installed via Homebrew
-            gem update mxup     # if installed via RubyGems
-        MSG
-      else
-        <<~MSG.chomp
-          #{header}
-          mxup #{running}.x changed the config format. Run `mxup migrations` to see
-          what changed and how to update this config, then set mxup_version to
-          '#{running}'. To keep the config as-is, install the major it was written for:
-            gem install mxup -v '~> #{wanted}.0'
-        MSG
-      end
+    # Only reachable for a generation newer than this mxup knows: older ones
+    # are read, not refused.
+    def format_from_the_future(wanted)
+      <<~MSG.chomp
+        This config targets the mxup #{wanted}.x config format, but mxup #{VERSION}
+        reads up to #{CURRENT_FORMAT_MAJOR}.x. Update mxup, then try again:
+          brew upgrade mxup   # if installed via Homebrew
+          gem update mxup     # if installed via RubyGems
+      MSG
     end
 
     # Resolve the selected profiles and merge them into `raw`.
@@ -177,6 +184,7 @@ module Mxup
         return
       end
 
+      validate_legacy_selection!(selected) if legacy_format?
       @profiles = selected.empty? ? default_profile_selection : selected
 
       unknown = @profiles - @profile_names
@@ -186,10 +194,125 @@ module Mxup
               "(available: #{@profile_names.join(', ')})"
       end
 
-      apply_profiles!(raw, @profiles.map do |n|
+      overrides = @profiles.map do |n|
         override = declared.fetch(n)
         [n, override.is_a?(Hash) ? override : {}]
-      end)
+      end
+
+      if legacy_format?
+        warn_legacy_profiles unless @format_pinned
+        apply_legacy_profile!(raw, *overrides.first)
+      else
+        apply_profiles!(raw, overrides)
+      end
+    end
+
+    # Selecting several profiles at once, and pointing `default_profile` at
+    # several, both arrived with format 1. Under format 0 exactly one profile is
+    # active, so say what to change instead of quietly using just the first.
+    def validate_legacy_selection!(selected)
+      if selected.size > 1
+        raise ArgumentError,
+              legacy_single_profile_message(
+                "--profile '#{selected.join(', ')}' selects #{selected.size} profiles"
+              )
+      end
+      return unless @default_profiles.size > 1
+
+      raise ArgumentError,
+            legacy_single_profile_message(
+              "default_profile lists #{@default_profiles.size} profiles"
+            )
+    end
+
+    def legacy_single_profile_message(subject)
+      <<~MSG.chomp
+        #{subject}, which the mxup 1.x config format added.
+        This config is read as the 0.x format, where one profile is active at a
+        time. Run `mxup migrations` to see what 1.x changed, then set
+        `mxup_version: '1'` to select several at once.
+      MSG
+    end
+
+    # Format 0 and format 1 read the same `profiles:` text differently, and this
+    # is the only place they diverge — so a config that hasn't opted in is told
+    # which meaning it is getting. Two cases stay quiet: a config without
+    # `profiles:` (the generations are identical for it, so there is nothing to
+    # do) and one that pins `mxup_version: '0'`, which is an informed choice
+    # rather than a config that never heard about the key.
+    def warn_legacy_profiles
+      warn <<~MSG.chomp
+        mxup: reading `profiles:` with the 0.x meaning (every window in `windows:` runs;
+        the profile overrides some and drops others with `~`). Run `mxup migrations`,
+        then set `mxup_version: '1'` to switch to additive profiles.
+      MSG
+    end
+
+    # Format 0 profile semantics, kept so configs written for mxup 0.3.1 and
+    # earlier keep running unchanged: the profile is a partial override on the
+    # base config, and every window it does not mention still runs.
+    def apply_legacy_profile!(raw, name, override)
+      validate_profile!(name, override)
+
+      PROFILE_SCALAR_KEYS.each { |key| raw[key] = override[key] if override.key?(key) }
+
+      if override.key?('live_env')
+        raw['live_env'] = (raw['live_env'] || {}).merge(override['live_env'] || {})
+      end
+
+      apply_legacy_windows!(raw, override['windows'] || {})
+    end
+
+    # `~` drops a window for this profile; any other value is merged onto the
+    # base entry, adding the window when the base declares none.
+    def apply_legacy_windows!(raw, windows)
+      return if windows.empty?
+
+      raw['windows'] ||= {}
+      removed = []
+
+      windows.each do |wname, woverride|
+        if woverride.nil?
+          raw['windows'].delete(wname)
+          removed << wname
+        else
+          raw['windows'][wname] = merge_legacy_window(raw['windows'][wname] || {}, woverride)
+        end
+      end
+
+      prune_removed_from_layouts!(raw, removed)
+    end
+
+    # Shallow merge, except that `env` and `commands` are themselves maps and
+    # merge entry by entry — so a profile can tweak one of their keys without
+    # redeclaring the rest.
+    def merge_legacy_window(base, override)
+      base.merge(override) do |key, base_val, prof_val|
+        if NESTED_WINDOW_KEYS.include?(key) && base_val.is_a?(Hash) && prof_val.is_a?(Hash)
+          base_val.merge(prof_val)
+        else
+          prof_val
+        end
+      end
+    end
+
+    # Strip only the windows this profile dropped from layout groups, so
+    # parse_layouts still reports a pane naming a window that was never in
+    # `windows:` as the typo it is — as 0.3.1 did. (The format 1 path prunes by
+    # what was *kept*, because there a window is absent until a profile opts in.)
+    def prune_removed_from_layouts!(raw, removed)
+      return if removed.empty?
+      return unless raw['layouts'].is_a?(Hash)
+      dropped = removed.to_set
+
+      raw['layouts'].each_value do |layout_def|
+        next unless layout_def.is_a?(Hash)
+        layout_def.reject! do |_group_name, group_def|
+          next false unless group_def.is_a?(Hash) && group_def['panes'].is_a?(Array)
+          group_def['panes'].reject! { |pn| dropped.include?(pn) }
+          group_def['panes'].empty?
+        end
+      end
     end
 
     # Duplicates collapse — naming the same profile twice is not a collision
@@ -387,7 +510,7 @@ module Mxup
     def validate_windows_present!
       return unless @windows.empty?
 
-      if @profiles.any?
+      if @profiles.any? && !legacy_format?
         raise ArgumentError,
               "Profile(s) #{@profiles.join(', ')} include no windows — nothing " \
               'would run. Each profile lists the windows it runs under `windows:`.'

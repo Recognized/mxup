@@ -4,11 +4,11 @@ module Mxup
   # The config format's history, one entry per major version, plus the renderer
   # behind `mxup migrations`.
   #
-  # mxup bumps its major version only when the config format changes in a
-  # breaking way (see Config#require_mxup_version!), so every major above the
-  # first has exactly one entry here describing what changed and how to update
-  # a config written for the previous one. When cutting a new major, add an
-  # entry — the version gate points users straight at this list.
+  # A new config format generation ships with a new mxup major, and mxup goes on
+  # reading every older generation (see Config#resolve_format_major!) — so every
+  # major above the first has exactly one entry here describing what changed and
+  # how to move a config written for the previous one. When cutting a new major,
+  # add an entry and bump Config::CURRENT_FORMAT_MAJOR to match its `to`.
   module Migrations
     # `from`/`to` are majors. `changes` each have a title and, for readability
     # at the terminal, pre-wrapped `before` / `now` / `fix` prose.
@@ -43,12 +43,15 @@ module Mxup
             fix:    'Nothing to change — a single name still works.'
           },
           {
-            title: '`mxup_version` is required',
+            title: '`mxup_version` selects which format a config is read as',
             before: 'The key did not exist.',
-            now:    'A config with no `mxup_version` is read as the 0.x format, ' \
-                    'so mxup 1.x refuses it. This is what makes the profile ' \
-                    'change above impossible to hit silently.',
-            fix:    "Add `mxup_version: '1'` once the config is migrated."
+            now:    'A config with no `mxup_version` is read as the 0.x format — ' \
+                    'profiles included — so it goes on running under mxup 1.x ' \
+                    'exactly as it did under 0.3.1. The key is what opts a ' \
+                    'config in to the format described above.',
+            fix:    'Nothing, to keep a 0.x config working. Set ' \
+                    "`mxup_version: '1'` once you have migrated its profiles; " \
+                    'that is also what unlocks selecting several at once.'
           }
         ]
       }
@@ -61,8 +64,10 @@ module Mxup
 
         ENTRIES.each { |entry| render_entry(entry, out) }
 
-        out.puts 'A config runs when its `mxup_version` major matches the running'
-        out.puts 'mxup. Set it to the major you have migrated to.'
+        out.puts '`mxup_version` names the generation a config is written for, and'
+        out.puts 'mxup reads every generation up to its own — so a config with no'
+        out.puts '`mxup_version` keeps running as 0.x. Set it to the major you have'
+        out.puts 'migrated to.'
       end
 
       private
